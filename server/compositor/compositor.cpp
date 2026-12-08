@@ -691,7 +691,7 @@ compositor::compositor(wivrn_session & session) :
         frame_rate(settings[0].fps),
         pacer(U_TIME_1S_IN_NS / frame_rate),
         squasher(vk, render_extent(session.get_info())),
-        foveation(vk, images[0].image.info().extent)
+        foveation(vk, images[0].image.info().extent, session.get_info().eye_gaze)
 {
 	comp_base * c_base = this;
 	// Ensure we can safely cast pointers

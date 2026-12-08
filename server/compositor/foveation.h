@@ -23,6 +23,7 @@
 #include "wivrn_packets.h"
 #include "xrt/xrt_defines.h"
 
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vulkan/vulkan_raii.hpp>
@@ -40,10 +41,16 @@ class foveation
 	std::mutex mutex;
 
 	const vk::Extent3D foveated_size; // per eye
+	const bool headset_eye_gaze;
 	std::array<XrVector2f, 2> foveation_angles = {};
 	float eye_x[2] = {}; // eye x position
 	std::optional<std::array<XrVector2f, 2>> external_angles;
+	bool have_fovs = false;
+	std::array<xrt_fov, 2> current_fovs = {};
 	std::array<to_headset::foveation_parameter, 2> params;
+
+	struct gaze_shm_writer;
+	std::unique_ptr<gaze_shm_writer> gaze_shm;
 
 	buffer_allocation gpu_buffer;
 	vk::raii::Sampler sampler;
@@ -66,6 +73,7 @@ class foveation
 
 	// must hold lock on mutex to call it
 	void compute_params();
+	void publish_gaze_locked(const std::array<xrt_fov, 2> & fovs);
 
 	void update_ubo(
 	        vk::raii::CommandBuffer & cmd,
@@ -74,7 +82,8 @@ class foveation
 	        std::array<xrt_fov, 2> src_fov);
 
 public:
-	foveation(wivrn::vk_bundle &, vk::Extent3D foveated_size);
+	foveation(wivrn::vk_bundle &, vk::Extent3D foveated_size, bool headset_eye_gaze = false);
+	~foveation();
 
 	void update_foveation(const from_headset::foveation &);
 	// Eye positions, only needed to place the external gaze target
