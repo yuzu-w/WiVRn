@@ -29,6 +29,7 @@
 #include "util/u_logging.h"
 #include "utils/method.h"
 
+#include <cmath>
 #include <cstdint>
 #include <openxr/openxr.h>
 
@@ -74,6 +75,31 @@ xrt_result_t wivrn_eye_tracker::get_tracked_pose(xrt_input_name name, int64_t at
 {
 	if (name == XRT_INPUT_GENERIC_EYE_GAZE_POSE)
 	{
+		{
+			std::lock_guard lock(mutex);
+			if (external_gaze)
+			{
+				*out_relation = {
+				        .relation_flags = xrt_space_relation_flags(
+				                XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+				                XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+				                XRT_SPACE_RELATION_POSITION_VALID_BIT |
+				                XRT_SPACE_RELATION_POSITION_TRACKED_BIT),
+				        .pose = {
+				                .orientation = *external_gaze,
+				                .position = {0, 0, 0},
+				        },
+				};
+				return XRT_SUCCESS;
+			}
+		}
+
+		if (not cnx.get_info().eye_gaze)
+		{
+			*out_relation = {};
+			return XRT_SUCCESS;
+		}
+
 		if (auto [min, max] = gaze.get_bounds(); min <= max)
 			at_timestamp_ns = std::clamp(at_timestamp_ns, min, max);
 		auto [production_timestamp, relation] = gaze.get_at(at_timestamp_ns);
@@ -89,5 +115,23 @@ xrt_result_t wivrn_eye_tracker::get_tracked_pose(xrt_input_name name, int64_t at
 void wivrn_eye_tracker::update_tracking(const from_headset::tracking & tracking, const clock_offset & offset)
 {
 	gaze.update_tracking(tracking, offset);
+}
+
+void wivrn_eye_tracker::set_external_gaze(const xrt_quat & q)
+{
+	std::lock_guard lock(mutex);
+	const float norm2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+	if (not std::isfinite(norm2) or norm2 < 1e-6f)
+	{
+		external_gaze.reset();
+		return;
+	}
+	const float inv_norm = 1.0f / std::sqrt(norm2);
+	external_gaze = xrt_quat{
+	        .x = q.x * inv_norm,
+	        .y = q.y * inv_norm,
+	        .z = q.z * inv_norm,
+	        .w = q.w * inv_norm,
+	};
 }
 } // namespace wivrn

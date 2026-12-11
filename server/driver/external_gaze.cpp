@@ -19,6 +19,7 @@
 #include "external_gaze.h"
 
 #include "compositor/compositor.h"
+#include "driver/wivrn_eye_tracker.h"
 #include "os/os_time.h"
 #include "util/u_logging.h"
 
@@ -36,8 +37,8 @@ static_assert(std::endian::native == std::endian::little, "external gaze packets
 namespace wivrn
 {
 
-external_gaze_receiver::external_gaze_receiver(compositor & comp, int port, std::chrono::milliseconds timeout) :
-        comp(comp), timeout(timeout)
+external_gaze_receiver::external_gaze_receiver(compositor & comp, wivrn_eye_tracker * eye_tracker, int port, std::chrono::milliseconds timeout) :
+        comp(comp), eye_tracker(eye_tracker), timeout(timeout)
 {
 	fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
@@ -82,6 +83,12 @@ void external_gaze_receiver::run(std::stop_token stop)
 	packet last{};
 	auto next_log = clock::now() + log_period;
 
+	auto publish = [this](const xrt_quat & q) {
+		comp.set_external_gaze(q);
+		if (eye_tracker)
+			eye_tracker->set_external_gaze(q);
+	};
+
 	while (not stop.stop_requested())
 	{
 		auto now = clock::now();
@@ -108,16 +115,16 @@ void external_gaze_receiver::run(std::stop_token stop)
 					age_sum_ns += os_monotonic_get_ns() - pkt.timestamp_ns;
 					if (pkt.flags & flag_valid)
 					{
-						comp.set_external_gaze(xrt_quat{pkt.x, pkt.y, pkt.z, pkt.w});
+						publish(xrt_quat{pkt.x, pkt.y, pkt.z, pkt.w});
 						if (not have_gaze)
-							U_LOG_I("External gaze: receiving, foveation follows the external eye tracker");
+							U_LOG_I("External gaze: receiving, foveation and OpenXR eye gaze follow the external eye tracker");
 						have_gaze = true;
 						deadline = now + timeout;
 					}
 					else if (have_gaze)
 					{
 						U_LOG_I("External gaze: sender reports no gaze, back to default foveation center");
-						comp.set_external_gaze(xrt_quat{});
+						publish(xrt_quat{});
 						have_gaze = false;
 					}
 				}
@@ -131,7 +138,7 @@ void external_gaze_receiver::run(std::stop_token stop)
 		if (have_gaze and now >= deadline)
 		{
 			U_LOG_I("External gaze: timed out, back to default foveation center");
-			comp.set_external_gaze(xrt_quat{});
+			publish(xrt_quat{});
 			have_gaze = false;
 		}
 

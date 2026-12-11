@@ -28,6 +28,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 
 namespace wivrn
 {
@@ -39,6 +40,7 @@ class wivrn_eye_tracker : public xrt_device
 	std::mutex mutex;
 	xrt_input gaze_input;
 	pose_list gaze;
+	std::optional<xrt_quat> external_gaze;
 	wivrn_session & cnx;
 
 public:
@@ -47,6 +49,7 @@ public:
 
 	xrt_result_t update_inputs();
 	void update_tracking(const from_headset::tracking &, const clock_offset &);
+	void set_external_gaze(const xrt_quat &);
 
 	xrt_result_t get_tracked_pose(xrt_input_name name, int64_t at_timestamp_ns, xrt_space_relation * out_relation);
 };

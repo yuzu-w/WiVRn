@@ -196,7 +196,7 @@ wivrn::wivrn_session::wivrn_session(std::unique_ptr<wivrn_connection> connection
 		}
 	}
 #endif
-	if (get_info().eye_gaze || is_forced_extension("EXT_eye_gaze_interaction"))
+	if (get_info().eye_gaze || conf.external_gaze.enabled || is_forced_extension("EXT_eye_gaze_interaction"))
 	{
 		// The tracker space needs to be attached to the head pose once the space overseer is created
 		static_xdevs[static_xdev_count++] = static_roles.eyes = &eye_tracker.emplace(*this);
@@ -267,18 +267,6 @@ wivrn::wivrn_session::wivrn_session(std::unique_ptr<wivrn_connection> connection
 	{
 		system_name += " on WiVRn";
 		strlcpy(xrt_system.base.properties.name, system_name.c_str(), std::size(xrt_system.base.properties.name));
-	}
-
-	if (conf.external_gaze.enabled)
-	{
-		try
-		{
-			external_gaze.emplace(compositor, conf.external_gaze.port, conf.external_gaze.timeout);
-		}
-		catch (std::exception & e)
-		{
-			U_LOG_E("External gaze receiver disabled: %s", e.what());
-		}
 	}
 
 	if (conf.hid_forwarding)
@@ -371,9 +359,25 @@ xrt_result_t wivrn::wivrn_session::create_session(std::unique_ptr<wivrn_connecti
 		}
 		if (res != XRT_SUCCESS)
 		{
-			U_LOG_W("failed to initialize eye tracker: %s", u_str_xrt_result(xret));
+			U_LOG_W("failed to initialize eye tracker: %s", u_str_xrt_result(res));
 			self->static_roles.eyes = nullptr;
 			self->eye_tracker.reset();
+		}
+	}
+
+	if (auto conf = configuration(); conf.external_gaze.enabled)
+	{
+		try
+		{
+			self->external_gaze.emplace(
+			        self->compositor,
+			        self->eye_tracker ? &*self->eye_tracker : nullptr,
+			        conf.external_gaze.port,
+			        conf.external_gaze.timeout);
+		}
+		catch (std::exception & e)
+		{
+			U_LOG_E("External gaze receiver disabled: %s", e.what());
 		}
 	}
 
