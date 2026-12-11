@@ -19,7 +19,6 @@
 
 #include "foveation.h"
 
-#include "util/u_logging.h"
 #include "utils/wivrn_vk_bundle.h"
 #include "vk/specialization_constants.h"
 #include "wivrn_packets.h"
@@ -27,19 +26,9 @@
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_limits.h"
 
-#include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
-#include <fcntl.h>
 #include <ranges>
-#include <string_view>
-#include <sys/file.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <vulkan/vulkan_raii.hpp>
 #include <vulkan/vulkan_structs.hpp>
 #include <openxr/openxr.h>
@@ -355,172 +344,6 @@ static void fill_param_2d(
 namespace wivrn
 {
 
-// GAZ2 v1 lock-free shared-memory gaze exporter (64 bytes, ABI-compatible with
-// dxvk-steam-frame-dfr's gaze_bridge::SharedGaze).
-struct foveation::gaze_shm_writer
-{
-	struct alignas(4) gaz2_packet
-	{
-		uint32_t words[16];
-	};
-	static_assert(sizeof(gaz2_packet) == 64);
-	static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
-
-	static constexpr uint32_t magic = 0x325a4147u; // "GAZ2"
-	static constexpr uint32_t version = 1u;
-
-	int fd = -1;
-	gaz2_packet * mem = nullptr;
-
-	gaze_shm_writer()
-	{
-		const char * env_path = std::getenv("WIVRN_GAZE_SHM_PATH");
-		if (env_path and (std::string_view(env_path) == "0" or std::string_view(env_path) == "off"))
-			return;
-
-		const char * path = (env_path and *env_path) ? env_path : "/dev/shm/vrchat_dfr_gaze";
-		fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-		if (fd < 0)
-		{
-			U_LOG_W("GAZ2 gaze export: cannot open %s: %s", path, std::strerror(errno));
-			return;
-		}
-
-		struct stat st{};
-		if (fstat(fd, &st) != 0 or not S_ISREG(st.st_mode) or st.st_uid != getuid())
-		{
-			U_LOG_W("GAZ2 gaze export: untrusted file %s, disabled", path);
-			close(fd);
-			fd = -1;
-			return;
-		}
-
-		if (flock(fd, LOCK_EX | LOCK_NB) != 0)
-		{
-			U_LOG_W("GAZ2 gaze export: %s locked by another writer, disabled", path);
-			close(fd);
-			fd = -1;
-			return;
-		}
-
-		if (st.st_size != off_t(sizeof(gaz2_packet)) and ftruncate(fd, sizeof(gaz2_packet)) != 0)
-		{
-			U_LOG_W("GAZ2 gaze export: cannot size %s: %s", path, std::strerror(errno));
-			close(fd);
-			fd = -1;
-			return;
-		}
-
-		void * addr = mmap(nullptr, sizeof(gaz2_packet), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		if (addr == MAP_FAILED)
-		{
-			U_LOG_W("GAZ2 gaze export: cannot map %s: %s", path, std::strerror(errno));
-			close(fd);
-			fd = -1;
-			return;
-		}
-
-		mem = static_cast<gaz2_packet *>(addr);
-		publish(false, {0.5f, 0.5f}, {0.5f, 0.5f});
-		U_LOG_I("GAZ2 gaze export active: %s", path);
-	}
-
-	gaze_shm_writer(const gaze_shm_writer &) = delete;
-	gaze_shm_writer & operator=(const gaze_shm_writer &) = delete;
-
-	void publish(bool valid, std::array<float, 2> u, std::array<float, 2> v)
-	{
-		if (not mem)
-			return;
-
-		auto load = [](const uint32_t * p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); };
-		auto store = [](uint32_t * p, uint32_t n) { __atomic_store_n(p, n, __ATOMIC_SEQ_CST); };
-		auto bits = [](float f) {
-			uint32_t n;
-			std::memcpy(&n, &f, sizeof(n));
-			return n;
-		};
-
-		const uint32_t seq = (load(&mem->words[3]) + 1u) | 1u;
-		store(&mem->words[3], seq);
-		store(&mem->words[0], magic);
-		store(&mem->words[1], version);
-		store(&mem->words[2], uint32_t(sizeof(gaz2_packet)));
-		store(&mem->words[4], valid ? 1u : 0u);
-		for (size_t eye = 0; eye < 2; ++eye)
-		{
-			store(&mem->words[5 + eye], bits(u[eye]));
-			store(&mem->words[7 + eye], bits(v[eye]));
-		}
-		for (size_t i = 9; i < 16; ++i)
-			store(&mem->words[i], 0u);
-		store(&mem->words[3], seq + 1u);
-	}
-
-	~gaze_shm_writer()
-	{
-		if (mem)
-		{
-			publish(false, {0.5f, 0.5f}, {0.5f, 0.5f});
-			munmap(mem, sizeof(gaz2_packet));
-		}
-		if (fd >= 0)
-			close(fd);
-	}
-};
-
-void foveation::publish_gaze_locked(const std::array<xrt_fov, 2> & fovs)
-{
-	if (not gaze_shm)
-		return;
-
-	bool valid = false;
-	std::array<XrVector2f, 2> angles{};
-	if (external_angles)
-	{
-		angles = *external_angles;
-		valid = true;
-	}
-	else if (headset_eye_gaze)
-	{
-		angles = foveation_angles;
-		valid = true;
-	}
-
-	std::array<float, 2> u{0.5f, 0.5f};
-	std::array<float, 2> v{0.5f, 0.5f};
-
-	if (valid)
-	{
-		for (size_t i = 0; i < 2; ++i)
-		{
-			const auto & fov = fovs[i];
-			if (not(fov.angle_right > fov.angle_left and fov.angle_up > fov.angle_down))
-			{
-				valid = false;
-				break;
-			}
-			const float cx = angles_to_center(angles[i].x, fov.angle_left, fov.angle_right);
-			const float cy = angles_to_center(angles[i].y, fov.angle_up, fov.angle_down);
-			u[i] = std::clamp((cx + 1.f) * 0.5f, 0.f, 1.f);
-			v[i] = std::clamp((cy + 1.f) * 0.5f, 0.f, 1.f);
-			if (not std::isfinite(u[i]) or not std::isfinite(v[i]))
-			{
-				valid = false;
-				break;
-			}
-		}
-	}
-
-	if (not valid)
-	{
-		u = {0.5f, 0.5f};
-		v = {0.5f, 0.5f};
-	}
-
-	gaze_shm->publish(valid, u, v);
-}
-
 void foveation::compute_params()
 {
 	for (size_t i = 0; i < 2; ++i)
@@ -547,10 +370,8 @@ void foveation::compute_params()
 	}
 }
 
-foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size, bool headset_eye_gaze) :
+foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size) :
         foveated_size(foveated_size),
-        headset_eye_gaze(headset_eye_gaze),
-        gaze_shm(std::make_unique<gaze_shm_writer>()),
         gpu_buffer(
                 bundle.device,
                 {
@@ -577,14 +398,10 @@ foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size, bool
 	bundle.name(descriptor_set, "foveation descriptor set");
 }
 
-foveation::~foveation() = default;
-
 void foveation::update_foveation(const from_headset::foveation & packet)
 {
 	std::lock_guard lock(mutex);
 	foveation_angles = packet.angles;
-	if (headset_eye_gaze and not external_angles and have_fovs)
-		publish_gaze_locked(current_fovs);
 }
 
 void foveation::update_eye_positions(const from_headset::tracking & tracking)
@@ -603,8 +420,6 @@ void foveation::set_external_gaze(const xrt_quat & q)
 	if (q.x == 0 and q.y == 0 and q.z == 0 and q.w == 0)
 	{
 		external_angles.reset();
-		if (have_fovs)
-			publish_gaze_locked(current_fovs);
 		return;
 	}
 
@@ -613,8 +428,6 @@ void foveation::set_external_gaze(const xrt_quat & q)
 	auto & angles = external_angles.emplace();
 	for (size_t i = 0; i < 2; ++i)
 		angles[i] = {convergence_angle(1, eye_x[i], -e.x), e.y};
-	if (have_fovs)
-		publish_gaze_locked(current_fovs);
 }
 
 static void fill_ubo(
@@ -666,15 +479,6 @@ void foveation::update_ubo(
 {
 	// Check if the last value is still valid
 	std::lock_guard lock(mutex);
-	if (src_fov[0].angle_right > src_fov[0].angle_left and
-	    src_fov[0].angle_up > src_fov[0].angle_down and
-	    src_fov[1].angle_right > src_fov[1].angle_left and
-	    src_fov[1].angle_up > src_fov[1].angle_down)
-	{
-		current_fovs = src_fov;
-		have_fovs = true;
-		publish_gaze_locked(current_fovs);
-	}
 	const auto & angles = external_angles ? *external_angles : foveation_angles;
 	if (last.flip_y == flip_y and
 	    last.src[0] == src_rect[0] and
