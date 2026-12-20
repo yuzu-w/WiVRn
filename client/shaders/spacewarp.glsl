@@ -35,11 +35,10 @@ struct eye_params_t
 layout(std140, set = 0, binding = 0) uniform frame_ubo_t
 {
 	eye_params_t eyes[2];
-	vec4 mv_scale;            // (scale_x, scale_y, scale_z, 0.0)
-	vec4 tex_params;          // (depth_w, depth_h, res_uv_scale_x, res_uv_scale_y)
-	vec4 residual_and_hand_xy; // (res_scale_x, res_scale_y, hand_center_x, hand_center_y)
-	vec4 hand_inv_r2_and_cz;  // (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
-	uvec4 control;            // (depth_mode, flags, hand_mask, reserved)
+	vec4 mv_scale;           // (scale_x, scale_y, scale_z, 0.0)
+	vec4 tex_and_hand_xy;    // (depth_w, depth_h, hand_center_x, hand_center_y)
+	vec4 hand_inv_r2_and_cz; // (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
+	uvec4 control;           // (depth_mode, flags, hand_mask, reserved)
 } ubo;
 
 #ifdef VERT_SHADER

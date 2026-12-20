@@ -357,7 +357,6 @@ std::shared_ptr<scenes::stream> scenes::stream::create(std::unique_ptr<wivrn_ses
 				};
 				// Must exist before the network thread starts
 				self->depth_receiver = std::make_unique<wivrn::spacewarp_depth_receiver>();
-				self->flow_receiver = std::make_unique<wivrn::spacewarp_flow_receiver>();
 				spdlog::info("Advertising XR_FB_space_warp to the server: {}x{}", info.space_warp->width, info.space_warp->height);
 			}
 		}
@@ -658,13 +657,6 @@ void scenes::stream::operator()(to_headset::spacewarp_data_shard && shard)
 	// Network thread: reassembly only, decompression happens on the receiver's worker thread
 	if (depth_receiver)
 		depth_receiver->push_shard(std::move(shard));
-}
-
-void scenes::stream::operator()(to_headset::spacewarp_flow_shard && shard)
-{
-	// Network thread: reassembly only, decompression happens on the receiver's worker thread
-	if (flow_receiver)
-		flow_receiver->push_shard(std::move(shard));
 }
 
 void scenes::stream::push_blit_handle(shard_accumulator * decoder, std::shared_ptr<shard_accumulator::blit_handle> handle)
@@ -1581,11 +1573,6 @@ void scenes::stream::render(const XrFrameState & frame_state)
 				}
 				auto sw_depth = spacewarp->select_depth(depth_frame.get(), depth_stream_active);
 
-				// Stage 4b.2: residual motion for the same frame (only used with real depth)
-				std::shared_ptr<const wivrn::decoded_flow_frame> flow_frame;
-				if (flow_receiver and eye_frames_match and sw_depth.frame)
-					flow_frame = flow_receiver->lookup(frame_idx);
-
 				if (spacewarp->force_const_depth())
 					++spacewarp_depth_stats.forced;
 				else if (sw_depth.frame)
@@ -1634,22 +1621,6 @@ void scenes::stream::render(const XrFrameState & frame_state)
 						             rx.frames_evicted_incomplete,
 						             rx.frames_dropped_queue,
 						             avg_decode_us);
-						if (flow_receiver)
-						{
-							const auto frx = flow_receiver->get_stats();
-							spdlog::info("SpaceWarp flow: used={} missing={} mismatch={} off={} | rx shards={} invalid={} decoded={} failed={} evicted={} dropped={} avg_decode_us={}",
-							             spacewarp_depth_stats.flow_used,
-							             spacewarp_depth_stats.flow_missing,
-							             spacewarp_depth_stats.flow_mismatch,
-							             spacewarp_depth_stats.flow_off,
-							             frx.shards,
-							             frx.shards_invalid,
-							             frx.frames_decoded,
-							             frx.frames_failed,
-							             frx.frames_evicted,
-							             frx.frames_dropped,
-							             frx.frames_decoded ? frx.decode_time_ns / frx.frames_decoded / 1000 : 0);
-						}
 					}
 					const XrTime last_log = frame_state.predictedDisplayTime;
 					spacewarp_depth_stats = {};
@@ -1675,7 +1646,6 @@ void scenes::stream::render(const XrFrameState & frame_state)
 				        .overlays = depth_frame ? std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t>(depth_frame->overlays)
 				                                : std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t>{},
 				        .depth = sw_depth,
-				        .flow = flow_frame.get(),
 				};
 				space_warp_info = spacewarp->record(command_buffer, *sw_frame, sw_input);
 				if (spacewarp->last_overlay_count() > 0)
@@ -1724,23 +1694,6 @@ void scenes::stream::render(const XrFrameState & frame_state)
 						++spacewarp_depth_stats.delta_off;
 						break;
 					case stream_spacewarp::app_delta_status::not_applicable:
-						break;
-				}
-				switch (spacewarp->last_flow_status())
-				{
-					case stream_spacewarp::flow_status::used:
-						++spacewarp_depth_stats.flow_used;
-						break;
-					case stream_spacewarp::flow_status::missing:
-						++spacewarp_depth_stats.flow_missing;
-						break;
-					case stream_spacewarp::flow_status::mismatch:
-						++spacewarp_depth_stats.flow_mismatch;
-						break;
-					case stream_spacewarp::flow_status::off:
-						++spacewarp_depth_stats.flow_off;
-						break;
-					case stream_spacewarp::flow_status::not_applicable:
 						break;
 				}
 			}

@@ -19,7 +19,6 @@
 #pragma once
 
 #include "spacewarp_depth_receiver.h"
-#include "spacewarp_flow_receiver.h"
 #include "vk/allocation.h"
 #include "xr/swapchain.h"
 #include <array>
@@ -84,9 +83,6 @@ public:
 		std::array<std::optional<XrPosef>, 2> hands{};
 		std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t> overlays{};
 		depth_input depth{};
-
-		// Stage 4b.2 residual motion of this frame (may be nullptr). Only read during record().
-		const wivrn::decoded_flow_frame * flow = nullptr;
 	};
 
 	// Why synthesis was skipped on the most recent record() call
@@ -133,20 +129,6 @@ public:
 	app_delta_status last_app_delta_status() const
 	{
 		return last_app_delta_status_;
-	}
-
-	// What record() did with frame_input::flow
-	enum class flow_status
-	{
-		not_applicable, // no real depth or synthesis skipped this frame
-		used,
-		missing,  // no residual for this frame
-		mismatch, // the residual is relative to another previous frame
-		off,      // debug.wivrn.spacewarp_residual = 0
-	};
-	flow_status last_flow_status() const
-	{
-		return last_flow_status_;
 	}
 
 	// Move-only RAII swapchain acquire/release guard:
@@ -257,18 +239,6 @@ private:
 	};
 	static constexpr size_t depth_upload_slot_count = 2;
 
-	// Stage 4b.2 residual motion: 2-layer R8G8_SNORM image, same double buffering as the depth
-	struct flow_upload_slot
-	{
-		buffer_allocation staging;
-		image_allocation image;
-		vk::raii::ImageView view = nullptr;
-		uint16_t width = 0;
-		uint16_t height = 0;
-		bool pending_copy = false;
-	};
-	static constexpr size_t flow_upload_slot_count = 2;
-
 	static constexpr size_t ubo_slot_count = 2;
 
 	// Destruction order (reverse): framebuffers -> image_views -> buffers/uploads -> pipelines -> layouts -> renderpass -> swapchains
@@ -287,18 +257,11 @@ private:
 	vk::raii::Sampler depth_rx_sampler = nullptr;
 	std::array<depth_upload_slot, depth_upload_slot_count> depth_slots;
 	size_t depth_slot_next = 0;
-	vk::raii::Sampler flow_sampler = nullptr;
-	std::array<flow_upload_slot, flow_upload_slot_count> flow_slots;
-	size_t flow_slot_next = 0;
-	// 1x1 zero residual bound when there is none (the descriptor must be valid)
-	flow_upload_slot flow_dummy;
-	bool flow_dummy_ready = false;
 	// Double-buffered host-visible UBO (frame UBO at offset 0, overlay UBO at overlay_ubo_offset_)
 	std::array<buffer_allocation, ubo_slot_count> ubo_slots;
 	size_t ubo_slot_next = 0;
 	vk::DeviceSize overlay_ubo_offset_ = 0;
 
-	flow_status last_flow_status_ = flow_status::not_applicable;
 	app_delta_status last_app_delta_status_ = app_delta_status::not_applicable;
 	skip_reason last_skip_reason_ = skip_reason::none;
 	uint32_t last_overlay_count_ = 0;
@@ -323,10 +286,6 @@ private:
 	float live_min_depth_m_ = default_min_depth_m;
 	// debug.wivrn.spacewarp_depth_scale: multiplies decoded real depth (diagnostics)
 	float live_depth_scale_ = 1.0f;
-	// debug.wivrn.spacewarp_residual: apply the Stage 4b.2 residual motion (default on)
-	bool live_residual_ = true;
-	// debug.wivrn.spacewarp_residual_scale: multiplies the residual (diagnostics)
-	float live_residual_scale_ = 1.0f;
 	// debug.wivrn.spacewarp_app_delta_mode: 0=off, 1=full, 2=mv_only, 3=inverted_xr
 	uint32_t live_app_delta_mode_ = 1;
 	// debug.wivrn.spacewarp_gpu_boost: request GPU BOOST perf level while AppSW is active (default on)
@@ -344,9 +303,4 @@ private:
 	depth_upload_slot & prepare_depth_slot(const wivrn::decoded_depth_frame & frame);
 	// Records the staging -> image copy and layout transitions (outside any render pass)
 	void record_depth_upload(vk::raii::CommandBuffer & cmd, depth_upload_slot & slot, const wivrn::decoded_depth_frame & frame);
-	// Allocates the slot if needed and fills its staging buffer (CPU side only, may throw)
-	flow_upload_slot & prepare_flow_slot(const wivrn::decoded_flow_frame & frame);
-	void allocate_flow_slot(flow_upload_slot & slot, uint16_t width, uint16_t height);
-	// Records the staging -> image copy (or the dummy clear) and layout transitions
-	void record_flow_upload(vk::raii::CommandBuffer & cmd, flow_upload_slot & slot, bool clear);
 };

@@ -661,27 +661,6 @@ void wivrn_session::send_spacewarp_depth(const encoded_depth_frame & frame)
 		        frame.compressed_payload.size());
 }
 
-void wivrn_session::send_spacewarp_flow(const encoded_flow_frame & frame)
-{
-	// Same threading rules as send_spacewarp_depth
-	const size_t max_payload = connection->has_stream()
-	                                   ? to_headset::spacewarp_flow_shard::max_payload_size
-	                                   : std::numeric_limits<uint32_t>::max();
-	const size_t shards = spacewarp_emit_flow_shards(frame, max_payload, [&](to_headset::spacewarp_flow_shard && shard) {
-		try
-		{
-			connection->send_stream(std::move(shard));
-		}
-		catch (...)
-		{
-		}
-	});
-	if (shards == 0)
-		U_LOG_W("SpaceWarp: dropped flow frame %lu (%zu bytes compressed)",
-		        static_cast<unsigned long>(frame.frame_idx),
-		        frame.compressed_payload.size());
-}
-
 static xrt_device_name get_name(interaction_profile profile)
 {
 	switch (profile)

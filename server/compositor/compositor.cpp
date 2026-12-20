@@ -560,98 +560,6 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 1);
 
-	// Stage 4b.1: luma extraction for the optical flow. Must be recorded here, in the same submit
-	// as foveation, because on the fast path `src` is the application's swapchain image.
-	bool flow_recorded = false;
-	{
-		static const int flow_mode = [] {
-			const char * v = std::getenv("WIVRN_RESIDUAL_FLOW");
-			return v ? std::atoi(v) : 0;
-		}();
-		static const uint32_t flow_scale = [] {
-			const char * v = std::getenv("WIVRN_FLOW_SCALE");
-			return uint32_t(std::clamp(v ? std::atoi(v) : 1, 1, 8));
-		}();
-		const bool fast_path = src[0] != squasher.get_views()[0];
-		const bool flow_wanted = not flow_failed and
-		                         (flow_mode >= 2 or (flow_mode == 1 and session.get_settings()->fps_divider > 1));
-		if (flow_wanted)
-		{
-			const uint32_t w = std::max<int>(src_rect[0].extent.w, 64) / flow_scale;
-			const uint32_t h = std::max<int>(src_rect[0].extent.h, 64) / flow_scale;
-			if (not flow or flow->luma_width() != w or flow->luma_height() != h)
-			{
-				flow.reset();
-				try
-				{
-					flow = std::make_unique<residual_flow>(vk, w, h);
-					flow->set_result_callback([tx = flow_tx](const residual_flow::result & r) { tx->on_result(r); });
-					flow_tx->set_active(true);
-				}
-				catch (std::exception & e)
-				{
-					U_LOG_E("residual_flow: initialization failed, disabled: %s", e.what());
-					flow_failed = true;
-				}
-			}
-			if (flow)
-			{
-				if (fast_path != flow_last_fast_path)
-					flow->reset();
-				flow_last_fast_path = fast_path;
-				std::array<flow_pose, 2> flow_poses;
-				std::array<flow_fov, 2> flow_fovs;
-				for (int e = 0; e < 2; ++e)
-				{
-					const auto & p = view_info.pose[e];
-					flow_poses[e] = {
-					        .orientation = {p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w},
-					        .position = {p.position.x, p.position.y, p.position.z},
-					};
-					const auto & f = view_info.fov[e];
-					flow_fovs[e] = {.left = f.angleLeft, .right = f.angleRight, .up = f.angleUp, .down = f.angleDown};
-				}
-				// WayVR panels & co: no residual where they cover the application
-				std::vector<flow_overlay> overlays;
-				for (const auto & layer: std::span(layer_accum.layers, layer_accum.layer_count))
-				{
-					const auto & d = layer.data;
-					if (d.type != XRT_LAYER_QUAD and d.type != XRT_LAYER_CYLINDER)
-						continue;
-					const xrt_pose & p = d.type == XRT_LAYER_QUAD ? d.quad.pose : d.cylinder.pose;
-					flow_overlay o{
-					        .type = d.type == XRT_LAYER_QUAD ? flow_overlay::kind::quad : flow_overlay::kind::cylinder,
-					        .view_space = (d.flags & XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT) != 0,
-					        .eyes = uint8_t(d.type == XRT_LAYER_QUAD ? d.quad.visibility : d.cylinder.visibility),
-					        .pose = {
-					                .orientation = {p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w},
-					                .position = {p.position.x, p.position.y, p.position.z},
-					        },
-					};
-					if (d.type == XRT_LAYER_QUAD)
-					{
-						o.width = d.quad.size.x;
-						o.height = d.quad.size.y;
-					}
-					else
-					{
-						o.radius = d.cylinder.radius;
-						o.central_angle = d.cylinder.central_angle;
-						o.aspect_ratio = d.cylinder.aspect_ratio;
-					}
-					overlays.push_back(o);
-				}
-				flow_recorded = flow->record_luma(cmd, images[i].frame_index, src, src_rect, flip_y, flow_poses, flow_fovs, std::move(overlays));
-			}
-		}
-		else if (flow)
-		{
-			flow.reset();
-			flow_tx->set_active(false);
-			flow_tx->reset();
-		}
-	}
-
 	view_info.foveation = foveation.foveate(
 	        vk.device,
 	        cmd,
@@ -740,10 +648,6 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	[[maybe_unused]] auto j = encode_request.exchange(i);
 	encode_request.notify_all();
 	assert(j == -1);
-
-	// Stage 4b.1: optical flow passes, after the encoders were kicked off
-	if (flow_recorded)
-		flow->submit(*sem, sem_info.value);
 
 	// Stage 2 / Stage 3 SpaceWarp depth capture runs AFTER color submit & encoder kickoff
 	// (0 us added to video encoders). Priority 1 (native OpenXR depth) MUST run BEFORE
@@ -1168,8 +1072,6 @@ compositor::compositor(wivrn_session & session) :
 	u_var_add_f32_timing(this, &squasher_times.var, "layers processing");
 	u_var_add_f32_timing(this, &foveation_times.var, "foveation");
 
-	flow_tx = std::make_shared<flow_sender>([this](const encoded_flow_frame & f) { this->session.send_spacewarp_flow(f); });
-
 	if (const char * env = std::getenv("WIVRN_FORCE_DEPTH_CAPTURE"); env and std::string_view(env) == "1")
 		force_depth_capture = true;
 
@@ -1219,8 +1121,6 @@ compositor::~compositor()
 	if (ext_depth_thread.joinable())
 		ext_depth_thread.join();
 	u_var_remove_root(this);
-	// Joins the flow worker, which sends through the session
-	flow.reset();
 	{
 		std::lock_guard depth_lock(depth_mutex);
 		clear_app_frame_target();
@@ -1538,7 +1438,7 @@ void compositor::configure_spacewarp_depth(uint16_t width, uint16_t height, dept
 	const uint16_t clamped_w = static_cast<uint16_t>(std::clamp<uint16_t>(width, 64, max_dim) & ~1u);
 	const uint16_t clamped_h = static_cast<uint16_t>(std::clamp<uint16_t>(height, 64, max_dim) & ~1u);
 
-	auto new_depth_cap = std::make_shared<depth_capture>(vk, clamped_w, clamped_h, wrap_depth_sink(std::move(sink)));
+	auto new_depth_cap = std::make_shared<depth_capture>(vk, clamped_w, clamped_h, std::move(sink));
 	std::shared_ptr<depth_capture> old_depth_cap;
 	std::shared_ptr<external_depth_receiver> old_external_depth;
 
@@ -1581,18 +1481,7 @@ void compositor::set_depth_sink(depth_sink_fn sink)
 {
 	std::lock_guard depth_lock(depth_mutex);
 	if (depth_cap)
-		depth_cap->set_sink(wrap_depth_sink(std::move(sink)));
-}
-
-depth_sink_fn compositor::wrap_depth_sink(depth_sink_fn sink)
-{
-	// Nothing is sent without a sink, so there is no depth for the residual either
-	if (not sink or not flow_tx)
-		return sink;
-	return [tx = flow_tx, sink = std::move(sink)](const encoded_depth_frame & f) {
-		tx->on_depth(f);
-		sink(f);
-	};
+		depth_cap->set_sink(std::move(sink));
 }
 
 void compositor::disable_spacewarp_depth(bool even_if_forced)

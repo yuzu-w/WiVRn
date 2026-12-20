@@ -140,8 +140,6 @@ private:
 	// Stage 2 real depth: created in create() when info.space_warp is advertised, before the
 	// network thread starts, destroyed after it is joined (~stream). Fed from the network thread.
 	std::unique_ptr<wivrn::spacewarp_depth_receiver> depth_receiver;
-	// Stage 4b.2 residual motion, same lifetime as depth_receiver
-	std::unique_ptr<wivrn::spacewarp_flow_receiver> flow_receiver;
 	struct
 	{
 		uint32_t real = 0;    // frames rendered with real depth
@@ -149,11 +147,6 @@ private:
 		uint32_t missing = 0; // depth missing/late while the stream was active
 		uint32_t idle = 0;    // no depth stream (Stage 1 constant depth)
 		uint32_t forced = 0;  // spacewarp_force_const_depth
-		// Stage 4b.2 residual motion
-		uint32_t flow_used = 0;     // applied
-		uint32_t flow_missing = 0;  // real depth but no residual for this frame (none sent, late or lost)
-		uint32_t flow_mismatch = 0; // residual relative to another previous frame
-		uint32_t flow_off = 0;      // debug.wivrn.spacewarp_residual = 0
 		// 6DoF app_space_delta_pose
 		uint32_t delta_used = 0;
 		uint32_t delta_none = 0;
@@ -315,7 +308,6 @@ public:
 	void operator()(to_headset::server_message &&);
 	void operator()(to_headset::video_stream_data_shard &&);
 	void operator()(to_headset::spacewarp_data_shard &&);
-	void operator()(to_headset::spacewarp_flow_shard &&);
 	void operator()(to_headset::haptics &&);
 	void operator()(to_headset::timesync_query &&);
 	void operator()(to_headset::tracking_control &&);

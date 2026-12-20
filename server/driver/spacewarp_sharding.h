@@ -205,40 +205,4 @@ size_t spacewarp_emit_shards(const Frame & f, size_t max_payload_size, Send && s
 	return total;
 }
 
-// Stage 4b.2: one compressed residual motion frame (server/compositor/flow_residual.h)
-struct encoded_flow_frame
-{
-	uint64_t frame_idx = 0;
-	to_headset::spacewarp_flow_shard::header_t header{};
-	std::span<uint8_t> compressed_payload; // per-frame scratch, encrypted in place by send_raw
-};
-
-// Splits a residual motion frame into spacewarp_flow_shard packets. Returns the number of shards
-// emitted, 0 if the payload is empty or does not fit in max_shards.
-template <typename Send>
-size_t spacewarp_emit_flow_shards(const encoded_flow_frame & f, size_t max_payload_size, Send && send)
-{
-	using shard_t = to_headset::spacewarp_flow_shard;
-	if (f.compressed_payload.empty() or max_payload_size == 0)
-		return 0;
-	max_payload_size = std::min<size_t>(max_payload_size, 0x7fff'0000);
-	const size_t total = (f.compressed_payload.size() + max_payload_size - 1) / max_payload_size;
-	if (total > shard_t::max_shards)
-		return 0;
-	for (size_t i = 0; i < total; ++i)
-	{
-		const size_t offset = i * max_payload_size;
-		const size_t size = std::min(max_payload_size, f.compressed_payload.size() - offset);
-		send(shard_t{
-		        .frame_idx = f.frame_idx,
-		        .shard_idx = static_cast<uint16_t>(i),
-		        .total_shards = static_cast<uint16_t>(total),
-		        .header = i == 0 ? std::optional(f.header) : std::nullopt,
-		        .payload = f.compressed_payload.subspan(offset, size),
-		        .data = {},
-		});
-	}
-	return total;
-}
-
 } // namespace wivrn

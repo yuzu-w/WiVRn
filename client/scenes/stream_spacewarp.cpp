@@ -61,12 +61,11 @@ struct spacewarp_frame_ubo
 {
 	spacewarp_eye_ubo eyes[2];                   // offset   0 (800 B)
 	glm::vec4 mv_scale;                          // offset 800 (16 B): (scale_x, scale_y, scale_z, 0)
-	glm::vec4 tex_params;                        // offset 816 (16 B): (depth_w, depth_h, res_uv_scale_x, res_uv_scale_y)
-	glm::vec4 residual_and_hand_xy;              // offset 832 (16 B): (res_scale_x, res_scale_y, hand_center_x, hand_center_y)
-	glm::vec4 hand_inv_r2_and_cz;                // offset 848 (16 B): (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
-	glm::uvec4 control;                          // offset 864 (16 B): (depth_mode, flags, hand_mask, reserved)
+	glm::vec4 tex_and_hand_xy;                   // offset 816 (16 B): (depth_w, depth_h, hand_center_x, hand_center_y)
+	glm::vec4 hand_inv_r2_and_cz;                // offset 832 (16 B): (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
+	glm::uvec4 control;                          // offset 848 (16 B): (depth_mode, flags, hand_mask, reserved)
 };
-static_assert(sizeof(spacewarp_frame_ubo) == 880);
+static_assert(sizeof(spacewarp_frame_ubo) == 864);
 
 // Must match std140 overlay_entry_t / overlay_ubo_t in spacewarp_overlay.glsl
 struct spacewarp_overlay_entry_ubo
@@ -439,8 +438,6 @@ stream_spacewarp::stream_spacewarp(
 	live_force_const_depth_ = env<bool>("spacewarp_force_const_depth").value_or(false);
 	live_min_depth_m_ = std::max(env<float>("spacewarp_min_depth_m").value_or(default_min_depth_m), 0.0f);
 	live_depth_scale_ = std::clamp(env<float>("spacewarp_depth_scale").value_or(1.0f), 0.01f, 100.0f);
-	live_residual_ = env<bool>("spacewarp_residual").value_or(true);
-	live_residual_scale_ = std::clamp(env<float>("spacewarp_residual_scale").value_or(1.0f), -4.0f, 4.0f);
 	live_app_delta_mode_ = std::min(env<uint32_t>("spacewarp_app_delta_mode").value_or(1u), 3u);
 	live_gpu_boost_ = env<bool>("spacewarp_gpu_boost").value_or(true);
 	live_overlay_mask_ = env<bool>("spacewarp_overlay_mask").value_or(true);
@@ -782,31 +779,10 @@ stream_spacewarp::stream_spacewarp(
 		                .unnormalizedCoordinates = VK_FALSE,
 		        });
 
-		// Stage 4b.2 residual motion: bilinear R8G8_SNORM (mandatory linear filtering format)
-		flow_sampler = vk::raii::Sampler(
-		        device,
-		        vk::SamplerCreateInfo{
-		                .magFilter = vk::Filter::eLinear,
-		                .minFilter = vk::Filter::eLinear,
-		                .mipmapMode = vk::SamplerMipmapMode::eNearest,
-		                .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-		                .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-		                .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-		                .maxLod = 0.0f,
-		                .unnormalizedCoordinates = VK_FALSE,
-		        });
-		allocate_flow_slot(flow_dummy, 1, 1);
-
 		std::array bindings{
 		        ubo_binding,
 		        vk::DescriptorSetLayoutBinding{
 		                .binding = 1,
-		                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-		                .descriptorCount = 1,
-		                .stageFlags = vk::ShaderStageFlagBits::eFragment,
-		        },
-		        vk::DescriptorSetLayoutBinding{
-		                .binding = 2,
 		                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
 		                .descriptorCount = 1,
 		                .stageFlags = vk::ShaderStageFlagBits::eFragment,
@@ -845,8 +821,6 @@ stream_spacewarp::stream_spacewarp(
 		pipeline_layout_depth = nullptr;
 		depth_ds_layout = nullptr;
 		depth_rx_sampler = nullptr;
-		flow_sampler = nullptr;
-		flow_dummy = {};
 		depth_path_available_ = false;
 	}
 
@@ -925,8 +899,6 @@ void stream_spacewarp::poll_live_properties()
 	const bool new_force_const_depth = env<bool>("spacewarp_force_const_depth").value_or(false);
 	const float new_min_depth = std::max(env<float>("spacewarp_min_depth_m").value_or(default_min_depth_m), 0.0f);
 	const float new_depth_scale = std::clamp(env<float>("spacewarp_depth_scale").value_or(1.0f), 0.01f, 100.0f);
-	const bool new_residual = env<bool>("spacewarp_residual").value_or(true);
-	const float new_residual_scale = std::clamp(env<float>("spacewarp_residual_scale").value_or(1.0f), -4.0f, 4.0f);
 	const uint32_t new_app_delta_mode = std::min(env<uint32_t>("spacewarp_app_delta_mode").value_or(1u), 3u);
 	const bool new_gpu_boost = env<bool>("spacewarp_gpu_boost").value_or(true);
 	const bool new_overlay_mask = env<bool>("spacewarp_overlay_mask").value_or(true);
@@ -942,8 +914,6 @@ void stream_spacewarp::poll_live_properties()
 	    new_force_const_depth != live_force_const_depth_ or
 	    new_min_depth != live_min_depth_m_ or
 	    new_depth_scale != live_depth_scale_ or
-	    new_residual != live_residual_ or
-	    new_residual_scale != live_residual_scale_ or
 	    new_app_delta_mode != live_app_delta_mode_ or
 	    new_gpu_boost != live_gpu_boost_ or
 	    new_overlay_mask != live_overlay_mask_ or
@@ -960,16 +930,12 @@ void stream_spacewarp::poll_live_properties()
 		             new_force_const_depth,
 		             new_min_depth,
 		             new_depth_scale);
-		spdlog::info("XR_FB_space_warp live config update: residual={}, residual_scale={:.2f}, app_delta_mode={}, gpu_boost={}, overlay_mask={}, hands={}, hand_radius={:.2f}",
-		             new_residual,
-		             new_residual_scale,
+		spdlog::info("XR_FB_space_warp live config update: app_delta_mode={}, gpu_boost={}, overlay_mask={}, hands={}, hand_radius={:.2f}",
 		             new_app_delta_mode,
 		             new_gpu_boost,
 		             new_overlay_mask,
 		             new_hands,
 		             new_hand_radius);
-		live_residual_ = new_residual;
-		live_residual_scale_ = new_residual_scale;
 		live_app_delta_mode_ = new_app_delta_mode;
 		live_gpu_boost_ = new_gpu_boost;
 		live_overlay_mask_ = new_overlay_mask;
@@ -1222,157 +1188,6 @@ void stream_spacewarp::record_depth_upload(vk::raii::CommandBuffer & cmd, depth_
 
 	slot.pending_copy = false;
 	slot.shader_readable = true;
-}
-
-void stream_spacewarp::allocate_flow_slot(flow_upload_slot & slot, uint16_t width, uint16_t height)
-{
-	// Safe to destroy: stream.cpp waited on the fence of the previous submission
-	slot.view = nullptr;
-	slot.image = image_allocation{};
-	slot.staging = buffer_allocation{};
-	slot.width = 0;
-	slot.height = 0;
-	slot.pending_copy = false;
-
-	slot.staging = buffer_allocation(
-	        device,
-	        vk::BufferCreateInfo{
-	                .size = size_t(width) * height * view_count * 2,
-	                .usage = vk::BufferUsageFlagBits::eTransferSrc,
-	        },
-	        VmaAllocationCreateInfo{
-	                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
-	                .usage = VMA_MEMORY_USAGE_AUTO,
-	        },
-	        "spacewarp residual staging");
-
-	slot.image = image_allocation(
-	        device,
-	        vk::ImageCreateInfo{
-	                .imageType = vk::ImageType::e2D,
-	                .format = vk::Format::eR8G8Snorm,
-	                .extent = {.width = width, .height = height, .depth = 1},
-	                .mipLevels = 1,
-	                .arrayLayers = view_count,
-	                .samples = vk::SampleCountFlagBits::e1,
-	                .tiling = vk::ImageTiling::eOptimal,
-	                .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
-	                .sharingMode = vk::SharingMode::eExclusive,
-	                .initialLayout = vk::ImageLayout::eUndefined,
-	        },
-	        VmaAllocationCreateInfo{
-	                .usage = VMA_MEMORY_USAGE_AUTO,
-	        },
-	        "spacewarp residual image");
-
-	slot.view = vk::raii::ImageView(
-	        device,
-	        vk::ImageViewCreateInfo{
-	                .image = slot.image,
-	                .viewType = vk::ImageViewType::e2DArray,
-	                .format = vk::Format::eR8G8Snorm,
-	                .subresourceRange = {
-	                        .aspectMask = vk::ImageAspectFlagBits::eColor,
-	                        .baseMipLevel = 0,
-	                        .levelCount = 1,
-	                        .baseArrayLayer = 0,
-	                        .layerCount = view_count,
-	                },
-	        });
-	slot.width = width;
-	slot.height = height;
-}
-
-stream_spacewarp::flow_upload_slot & stream_spacewarp::prepare_flow_slot(const wivrn::decoded_flow_frame & frame)
-{
-	auto & slot = flow_slots[flow_slot_next];
-	flow_slot_next = (flow_slot_next + 1) % flow_slots.size();
-
-	if (not slot.image or slot.width != frame.width or slot.height != frame.height)
-	{
-		allocate_flow_slot(slot, frame.width, frame.height);
-		spdlog::info("XR_FB_space_warp: allocated residual upload slot {}x{} x{} layers", frame.width, frame.height, view_count);
-	}
-
-	// int8 [eye][row][col][x, y] is exactly the 2-layer R8G8 layout
-	std::memcpy(slot.staging.map(), frame.data.data(), frame.data.size());
-	vmaFlushAllocation(vk_allocator::instance(), slot.staging, 0, VK_WHOLE_SIZE);
-	slot.pending_copy = true;
-	return slot;
-}
-
-void stream_spacewarp::record_flow_upload(vk::raii::CommandBuffer & cmd, flow_upload_slot & slot, bool clear)
-{
-	if (not slot.pending_copy and not clear)
-		return;
-
-	const vk::ImageSubresourceRange range{
-	        .aspectMask = vk::ImageAspectFlagBits::eColor,
-	        .baseMipLevel = 0,
-	        .levelCount = 1,
-	        .baseArrayLayer = 0,
-	        .layerCount = view_count,
-	};
-
-	cmd.pipelineBarrier(
-	        vk::PipelineStageFlagBits::eTopOfPipe,
-	        vk::PipelineStageFlagBits::eTransfer,
-	        {},
-	        {},
-	        {},
-	        vk::ImageMemoryBarrier{
-	                .srcAccessMask = {},
-	                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
-	                .oldLayout = vk::ImageLayout::eUndefined,
-	                .newLayout = vk::ImageLayout::eTransferDstOptimal,
-	                .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
-	                .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
-	                .image = slot.image,
-	                .subresourceRange = range,
-	        });
-
-	if (clear)
-	{
-		cmd.clearColorImage(slot.image, vk::ImageLayout::eTransferDstOptimal, vk::ClearColorValue{std::array<float, 4>{0, 0, 0, 0}}, range);
-	}
-	else
-	{
-		cmd.copyBufferToImage(
-		        slot.staging,
-		        slot.image,
-		        vk::ImageLayout::eTransferDstOptimal,
-		        vk::BufferImageCopy{
-		                .bufferOffset = 0,
-		                .bufferRowLength = 0,
-		                .bufferImageHeight = 0,
-		                .imageSubresource = {
-		                        .aspectMask = vk::ImageAspectFlagBits::eColor,
-		                        .mipLevel = 0,
-		                        .baseArrayLayer = 0,
-		                        .layerCount = view_count,
-		                },
-		                .imageOffset = {0, 0, 0},
-		                .imageExtent = {.width = slot.width, .height = slot.height, .depth = 1},
-		        });
-	}
-
-	cmd.pipelineBarrier(
-	        vk::PipelineStageFlagBits::eTransfer,
-	        vk::PipelineStageFlagBits::eFragmentShader,
-	        {},
-	        {},
-	        {},
-	        vk::ImageMemoryBarrier{
-	                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-	                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
-	                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
-	                .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-	                .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
-	                .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
-	                .image = slot.image,
-	                .subresourceRange = range,
-	        });
-	slot.pending_copy = false;
 }
 
 vk::Framebuffer stream_spacewarp::get_framebuffer(int mv_idx, int depth_idx)
@@ -1631,38 +1446,6 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		cur_far_z[v] = zf;
 	}
 
-	// Stage 4b.2 residual motion: only on top of real depth when not skipping
-	const wivrn::decoded_flow_frame * flow = nullptr;
-	if (not use_real_depth_gpu or not flow_dummy.image)
-		last_flow_status_ = flow_status::not_applicable;
-	else if (not live_residual_)
-		last_flow_status_ = flow_status::off;
-	else if (not input.flow or input.flow->frame_idx != input.frame_index or
-	         input.flow->data.size() != size_t(input.flow->width) * input.flow->height * view_count * 2)
-		last_flow_status_ = flow_status::missing;
-	else if (input.flow->prev_frame_idx != history.frame_index)
-		last_flow_status_ = flow_status::mismatch;
-	else
-	{
-		flow = input.flow;
-		last_flow_status_ = flow_status::used;
-	}
-
-	flow_upload_slot * flow_slot = nullptr;
-	if (flow)
-	{
-		try
-		{
-			flow_slot = &prepare_flow_slot(*flow);
-		}
-		catch (std::exception & e)
-		{
-			spdlog::error("XR_FB_space_warp: residual upload failed: {}", e.what());
-			flow = nullptr;
-			last_flow_status_ = flow_status::missing;
-		}
-	}
-
 	// 4. Build multiview frame UBO (per-eye transforms, precomputed depth decode, controller hands)
 	const glm::vec3 mv_scale = compute_mv_scale(live_mv_flip_);
 	const bool identity_delta = is_identity_pose(effective_mv_delta);
@@ -1691,26 +1474,17 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 
 	spacewarp_frame_ubo frame_ubo{};
 	frame_ubo.mv_scale = glm::vec4(mv_scale, 0.0f);
-	if (use_real_depth_gpu)
-	{
-		frame_ubo.tex_params.x = float(real_depth->width);
-		frame_ubo.tex_params.y = float(real_depth->height);
-		if (flow)
-		{
-			frame_ubo.tex_params.z = float(flow->luma_width) / (8.0f * float(flow->width));
-			frame_ubo.tex_params.w = float(flow->luma_height) / (8.0f * float(flow->height));
-			frame_ubo.residual_and_hand_xy.x = flow->ndc_step[0] * (127.0f * live_residual_scale_);
-			frame_ubo.residual_and_hand_xy.y = flow->ndc_step[1] * (127.0f * live_residual_scale_);
-		}
-	}
 
 	// Controller-pose-driven 3D depth-gated hand motion vectors (only active with real depth & valid hand history)
 	uint32_t active_hand_mask = 0u;
 	uint32_t active_hands_count = 0u;
 	const glm::dvec3 hand_center(0.0, 0.0, -0.01);
 	const glm::dvec3 hand_radii = glm::dvec3(0.13, 0.13, 0.17) * double(live_hand_radius_);
-	frame_ubo.residual_and_hand_xy.z = float(hand_center.x);
-	frame_ubo.residual_and_hand_xy.w = float(hand_center.y);
+	frame_ubo.tex_and_hand_xy = glm::vec4(
+	        use_real_depth_gpu ? float(real_depth->width) : 0.0f,
+	        use_real_depth_gpu ? float(real_depth->height) : 0.0f,
+	        float(hand_center.x),
+	        float(hand_center.y));
 	frame_ubo.hand_inv_r2_and_cz = glm::vec4(
 	        float(1.0 / (hand_radii.x * hand_radii.x)),
 	        float(1.0 / (hand_radii.y * hand_radii.y)),
@@ -1938,16 +1712,7 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 
 	// Real-depth staging -> image copy + barriers (only when not skipping)
 	if (use_real_depth_gpu)
-	{
 		record_depth_upload(cmd, *depth_slot, *real_depth);
-		if (not flow_dummy_ready and flow_dummy.image)
-		{
-			record_flow_upload(cmd, flow_dummy, true);
-			flow_dummy_ready = true;
-		}
-		if (flow_slot)
-			record_flow_upload(cmd, *flow_slot, false);
-	}
 
 	const vk::DescriptorBufferInfo frame_ubo_info{
 	        .buffer = ubo_buf,
@@ -1977,11 +1742,6 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		        .imageView = *depth_slot->view,
 		        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
 		};
-		const vk::DescriptorImageInfo flow_image_info{
-		        .sampler = *flow_sampler,
-		        .imageView = flow_slot ? *flow_slot->view : *flow_dummy.view,
-		        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-		};
 		cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline_depth);
 		cmd.pushDescriptorSetKHR(
 		        vk::PipelineBindPoint::eGraphics,
@@ -2001,13 +1761,6 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		                        .descriptorCount = 1,
 		                        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
 		                        .pImageInfo = &depth_image_info,
-		                },
-		                vk::WriteDescriptorSet{
-		                        .dstBinding = 2,
-		                        .dstArrayElement = 0,
-		                        .descriptorCount = 1,
-		                        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-		                        .pImageInfo = &flow_image_info,
 		                },
 		        });
 	}

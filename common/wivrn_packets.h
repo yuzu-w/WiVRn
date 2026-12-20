@@ -36,7 +36,6 @@
 #include "packed_quaternion.h"
 #include "smp.h"
 #include "spacewarp_codec.h"
-#include "spacewarp_flow_codec.h"
 #include "wivrn_serialization_types.h"
 
 namespace wivrn
@@ -991,44 +990,6 @@ public:
 	data_holder data;
 };
 
-// Stage 4b.2: residual (non camera) motion of the eye images, from the server optical flow, sent
-// alongside the video frame with the same frame_idx. See common/spacewarp_flow_codec.h and
-// docs/spacewarp/11-stage4b-residual-optical-flow-design.md §4
-class spacewarp_flow_shard
-{
-public:
-	inline static constexpr size_t max_payload_size = 1360;
-	inline static constexpr uint16_t max_shards = 128; // ~174 KB, the server budget is lower
-
-	// Matches video_stream_data_shard::frame_idx
-	uint64_t frame_idx;
-	uint16_t shard_idx;
-	uint16_t total_shards;
-
-	// Present on shard_idx == 0 only
-	struct header_t
-	{
-		// The residual is relative to this frame: only usable when it is the previous frame
-		// the headset used for SpaceWarp
-		uint64_t prev_frame_idx;
-		uint16_t width;  // per eye grid width (8x8 luma blocks)
-		uint16_t height; // per eye grid height
-		// Luma image size per eye: grid cell (x, y) is centered on luma pixel (8x + 4, 8y + 4)
-		uint16_t luma_width;
-		uint16_t luma_height;
-		std::array<float, 2> ndc_step; // NDC per quantization unit (x, y)
-		uint32_t uncompressed_size;    // 2 * width * height * 2
-		spacewarp_flow_compression compression;
-		uint8_t flags; // reserved
-	};
-	std::optional<header_t> header;
-
-	std::span<uint8_t> payload;
-
-	// Container for the data, read payload instead
-	data_holder data;
-};
-
 struct haptics
 {
 	device_id id;
@@ -1125,8 +1086,7 @@ using packets = std::variant<
         application_list,
         application_icon,
         running_applications,
-        spacewarp_data_shard,
-        spacewarp_flow_shard>;
+        spacewarp_data_shard>;
 } // namespace to_headset
 } // namespace wivrn
 

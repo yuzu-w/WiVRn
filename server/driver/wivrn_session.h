@@ -241,9 +241,6 @@ public:
 
 	void set_foveated_size(uint32_t width, uint32_t height);
 
-	// Stage 4b.2: residual motion shards, runs on the residual_flow worker thread
-	void send_spacewarp_flow(const encoded_flow_frame &);
-
 private:
 	void run_net(std::stop_token stop);
 	void run_worker(std::stop_token stop);

@@ -33,8 +33,6 @@
 #include "foveation.h"
 #include "layer_squasher.h"
 #include "pacer.h"
-#include "flow_sender.h"
-#include "residual_flow.h"
 #include "utils/wivrn_vk_bundle.h"
 
 #include "main/comp_compositor.h"
@@ -161,14 +159,6 @@ private:
 	void ext_depth_work(std::stop_token stop);
 	uint64_t last_compositor_frame_id = 0;
 	bool force_depth_capture = false;
-
-	// Stage 4b.1: FFX optical flow on the eye images (WIVRN_RESIDUAL_FLOW=1: when fps_divider > 1, 2: always)
-	std::unique_ptr<residual_flow> flow;
-	bool flow_failed = false;
-	bool flow_last_fast_path = false;
-	// Stage 4b.2: residual motion sent to the headset; outlives depth_cap (its sink taps the depth)
-	std::shared_ptr<flow_sender> flow_tx;
-	depth_sink_fn wrap_depth_sink(depth_sink_fn sink);
 
 	std::array<std::unique_ptr<video_encoder>, 3> encoders;
 

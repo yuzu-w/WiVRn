@@ -17,8 +17,8 @@
  */
 
 // Stage 2 multiview real-depth XR_FB_space_warp fragment shader.
-// Includes precomputed depth decoding, optional controller-pose 3D depth-gated hand
-// motion vectors, and Stage 4b.2 residual optical flow.
+// Includes precomputed depth decoding and optional controller-pose 3D depth-gated hand
+// motion vectors.
 // Never executed on frame_skip frames (stream_spacewarp uses pipeline_const instead).
 #version 450
 #extension GL_EXT_multiview : require
@@ -46,18 +46,14 @@ struct eye_params_t
 layout(std140, set = 0, binding = 0) uniform frame_ubo_t
 {
 	eye_params_t eyes[2];
-	vec4 mv_scale;             // (scale_x, scale_y, scale_z, 0.0)
-	vec4 tex_params;           // (depth_w, depth_h, res_uv_scale_x, res_uv_scale_y)
-	vec4 residual_and_hand_xy; // (res_scale_x, res_scale_y, hand_center_x, hand_center_y)
-	vec4 hand_inv_r2_and_cz;   // (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
-	uvec4 control;             // (depth_mode, flags, hand_mask, reserved)
+	vec4 mv_scale;           // (scale_x, scale_y, scale_z, 0.0)
+	vec4 tex_and_hand_xy;    // (depth_w, depth_h, hand_center_x, hand_center_y)
+	vec4 hand_inv_r2_and_cz; // (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
+	uvec4 control;           // (depth_mode, flags, hand_mask, reserved)
 } ubo;
 
 // 2 layers (eye 0, eye 1) of full-range 16-bit codes (VK_FORMAT_R16_UINT), nearest only
 layout(set = 0, binding = 1) uniform usampler2DArray depth_rx;
-
-// Stage 4b.2 residual (non camera) motion, R8G8_SNORM, one texel per 8x8 luma block, bilinear
-layout(set = 0, binding = 2) uniform sampler2DArray residual;
 
 layout(location = 0) in vec2 inUV;
 layout(location = 0) out vec4 outMotionVector;
@@ -69,7 +65,7 @@ void main()
 	const uint depth_mode = ubo.control.x;
 
 	// Nearest texel, never filter depth
-	const vec2 depth_sz = ubo.tex_params.xy;
+	const vec2 depth_sz = ubo.tex_and_hand_xy.xy;
 	const ivec2 max_coord = ivec2(depth_sz) - ivec2(1);
 	const ivec2 texel = clamp(ivec2(inUV * depth_sz), ivec2(0), max_coord);
 	const float code = float(texelFetch(depth_rx, ivec3(texel, view_index), 0).r);
@@ -115,7 +111,6 @@ void main()
 
 	// Controller-pose-driven 3D depth-gated hand motion vectors.
 	// Fast coherent 2D UV AABB early-out skips >90% of pixels.
-	float hand_w = 0.0;
 	if (ubo.control.z != 0u)
 	{
 		const bool in_h0 = ((ubo.control.z & 1u) != 0u) &&
@@ -127,7 +122,7 @@ void main()
 		if (in_h0 || in_h1)
 		{
 			const vec3 inv_r2 = ubo.hand_inv_r2_and_cz.xyz;
-			const vec3 h_center = vec3(ubo.residual_and_hand_xy.zw, ubo.hand_inv_r2_and_cz.w);
+			const vec3 h_center = vec3(ubo.tex_and_hand_xy.zw, ubo.hand_inv_r2_and_cz.w);
 			float best_d2 = 1.0;
 			int best_h = -1;
 
@@ -158,20 +153,12 @@ void main()
 				if (prev_clip_h.w > 1e-4)
 				{
 					// Core r <= 0.75 (d2 <= 0.5625) gets full rigid controller MV; smooth transition at wrist/rim
-					hand_w = smoothstep(1.0, 0.5625, best_d2);
+					const float hand_w = smoothstep(1.0, 0.5625, best_d2);
 					const vec3 mv_hand = cur_ndc - (prev_clip_h.xyz / prev_clip_h.w);
 					mv = mix(mv, mv_hand, hand_w);
 				}
 			}
 		}
-	}
-
-	// Stage 4b.2 residual motion (attenuated where analytic hand MV is applied)
-	const vec2 residual_scale = ubo.residual_and_hand_xy.xy;
-	if (residual_scale != vec2(0.0))
-	{
-		const vec2 tc = inUV * ubo.tex_params.zw;
-		mv.xy += texture(residual, vec3(tc, float(view_index))).xy * residual_scale * (1.0 - hand_w);
 	}
 
 	outMotionVector = vec4(mv * ubo.mv_scale.xyz, 0.0);
