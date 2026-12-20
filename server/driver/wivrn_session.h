@@ -163,6 +163,9 @@ public:
 		return hmd;
 	}
 
+	// Read-only left/right controller grip poses in OpenXR world space at at_timestamp_ns for SpaceWarp
+	std::array<std::optional<XrPosef>, 2> get_spacewarp_hand_poses(int64_t at_timestamp_ns);
+
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns, int64_t now);
 	void add_tracking_request(device_id, int64_t at_ns, int64_t produced_ns);
 

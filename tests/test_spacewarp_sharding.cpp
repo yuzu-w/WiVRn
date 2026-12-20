@@ -54,6 +54,9 @@ struct fake_encoded_depth_frame
 	spacewarp_compression compression = spacewarp_compression::zlib_med_bs;
 	uint8_t precision_bits = spacewarp_default_precision_bits;
 	uint8_t flags = 0;
+	std::optional<shard_t::app_delta_t> app_delta;
+	std::array<std::optional<XrPosef>, 2> hands{};
+	std::vector<shard_t::overlay_t> overlays;
 	std::span<const uint8_t> compressed_payload;
 };
 
@@ -179,13 +182,80 @@ void test_shard_roundtrip_and_wire_size()
 	        .data = {},
 	};
 
-	// header_t must be trivially serialized (no padding on the wire)
-	CHECK(serialized_size(*shard.header) == 28);
+	// header_t without app_delta, hands, overlays:
+	// 28 base + 1 app_delta tag + 2 hands tags + 2 overlays len = 33 bytes
+	CHECK(serialized_size(*shard.header) == 33);
+	CHECK(spacewarp_header_wire_size(*shard.header) == serialized_size(*shard.header));
+
+	// header_t with app_delta: 33 + 36 = 69 bytes
+	shard.header->app_delta = shard_t::app_delta_t{
+	        .prev_frame_idx = 0x0123'4567'89ab'cde0ull,
+	        .pose = {
+	                .orientation = {0.0f, 0.0f, 0.0f, 1.0f},
+	                .position = {0.1f, -0.02f, 0.3f},
+	        },
+	};
+	CHECK(serialized_size(*shard.header) == 69);
+	CHECK(spacewarp_header_wire_size(*shard.header) == serialized_size(*shard.header));
 
 	const size_t wire = udp_datagram_size(shard);
-	std::printf("       shard 0 UDP datagram at max_payload_size=%zu: %zu bytes\n", shard_t::max_payload_size, wire);
+	std::printf("       shard 0 UDP datagram at max_payload_size=%zu (with app_delta): %zu bytes\n", shard_t::max_payload_size, wire);
 	CHECK(wire <= 1412);
 	CHECK(wire < 2048); // UDP::receive_raw() slot
+
+	// Check exact wire size & dynamic shard-0 MTU cap with app_delta + 2 hands + max_overlays (16)
+	{
+		std::vector<uint8_t> full_payload(4000, 0x5a);
+		fake_encoded_depth_frame heavy{
+		        .frame_idx = 4242,
+		        .width = 384,
+		        .height = 384,
+		        .uncompressed_size = 4u * 384 * 384,
+		        .app_delta = shard.header->app_delta,
+		        .hands = {
+		                XrPosef{.orientation = {0, 0, 0, 1}, .position = {-0.2f, -0.1f, -0.4f}},
+		                XrPosef{.orientation = {0, 0, 0, 1}, .position = {0.2f, -0.1f, -0.4f}},
+		        },
+		        .compressed_payload = full_payload,
+		};
+		for (size_t k = 0; k < shard_t::max_overlays + 2; ++k) // extra entries must be capped to max_overlays
+		{
+			heavy.overlays.push_back(shard_t::overlay_t{
+			        .kind = (k % 2 == 0) ? shard_t::overlay_t::kind_t::quad : shard_t::overlay_t::kind_t::cylinder,
+			        .flags = shard_t::overlay_t::flag_eye_left | shard_t::overlay_t::flag_eye_right,
+			        .pose = {.orientation = {0, 0, 0, 1}, .position = {0.0f, 1.5f, -1.5f}},
+			        .params = (k % 2 == 0) ? std::array<float, 3>{1.2f, 0.8f, 0.0f} : std::array<float, 3>{2.0f, 1.0f, 1.6f},
+			});
+		}
+
+		std::vector<uint8_t> recombined;
+		size_t max_heavy_dgram = 0;
+		const size_t n_heavy = spacewarp_emit_shards(heavy, shard_t::max_payload_size, [&](shard_t && s) {
+			if (s.shard_idx == 0)
+			{
+				CHECK(s.header.has_value());
+				CHECK(s.header->overlays.size() == shard_t::max_overlays);
+				CHECK(spacewarp_header_wire_size(*s.header) == serialized_size(*s.header));
+			}
+			const size_t dgram = udp_datagram_size(s);
+			max_heavy_dgram = std::max(max_heavy_dgram, dgram);
+			CHECK(dgram <= shard_t::max_udp_datagram_size);
+			auto back_s = deserialize<shard_t>(serialize(s));
+			recombined.insert(recombined.end(), back_s.payload.begin(), back_s.payload.end());
+			if (back_s.shard_idx == 0)
+			{
+				CHECK(back_s.header->hands[0].has_value());
+				CHECK(back_s.header->hands[1].has_value());
+				CHECK(back_s.header->overlays.size() == shard_t::max_overlays);
+			}
+		});
+		CHECK(n_heavy >= 3);
+		CHECK(recombined == full_payload);
+		std::printf("       heavy shard 0 (app_delta + 2 hands + %zu overlays): %zu shards, max datagram %zu <= 1412 B\n",
+		            shard_t::max_overlays,
+		            n_heavy,
+		            max_heavy_dgram);
+	}
 
 	auto back = deserialize<shard_t>(serialize(shard));
 	CHECK(back.frame_idx == shard.frame_idx);
@@ -200,6 +270,10 @@ void test_shard_roundtrip_and_wire_size()
 	CHECK(back.header->compression == spacewarp_compression::zlib_med_bs);
 	CHECK(back.header->precision_bits == 12);
 	CHECK(back.header->flags == spacewarp_flag_infinite_far);
+	CHECK(back.header->app_delta.has_value());
+	CHECK(back.header->app_delta->prev_frame_idx == 0x0123'4567'89ab'cde0ull);
+	CHECK(back.header->app_delta->pose.position.x == 0.1f);
+	CHECK(back.header->app_delta->pose.orientation.w == 1.0f);
 	CHECK(back.payload.size() == payload.size());
 	CHECK(std::equal(back.payload.begin(), back.payload.end(), payload.begin()));
 	CHECK(back.data.c != nullptr); // zero-copy buffer retained
@@ -286,7 +360,7 @@ void check_split_and_recombine(size_t size, std::mt19937 & rng)
 void test_split_and_recombine()
 {
 	std::mt19937 rng(42);
-	for (size_t size: {size_t(1), size_t(1360), size_t(1361), size_t(12000), size_t(50000)})
+	for (size_t size: {size_t(1), shard_t::max_payload_size, shard_t::max_payload_size + 1, size_t(12000), size_t(50000)})
 		check_split_and_recombine(size, rng);
 
 	// TCP only: one shard regardless of size
@@ -319,13 +393,13 @@ void test_split_and_recombine()
 		CHECK(spacewarp_emit_shards(f, shard_t::max_payload_size, [](shard_t &&) { CHECK(false); }) == 0);
 	}
 
-	CHECK(spacewarp_shard_count(0, 1360) == 1);
-	CHECK(spacewarp_shard_count(1360, 1360) == 1);
-	CHECK(spacewarp_shard_count(1361, 1360) == 2);
-	CHECK(spacewarp_shard_count(1360 * 256, 1360) == 256);
-	CHECK(spacewarp_shard_count(1360 * 256 + 1, 1360) == 0);
+	CHECK(spacewarp_shard_count(0, 1320) == 1);
+	CHECK(spacewarp_shard_count(1320, 1320) == 1);
+	CHECK(spacewarp_shard_count(1321, 1320) == 2);
+	CHECK(spacewarp_shard_count(1320 * 256, 1320) == 256);
+	CHECK(spacewarp_shard_count(1320 * 256 + 1, 1320) == 0);
 
-	std::printf("[PASS] multi-shard split & recombination (1, 1360, 1361, 12000, 50000 B), TCP single shard, overflow guard\n");
+	std::printf("[PASS] multi-shard split & recombination (1, 1320, 1321, 12000, 50000 B), TCP single shard, overflow guard\n");
 }
 
 void test_discontinuity_only()

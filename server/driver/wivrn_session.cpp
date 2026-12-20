@@ -1571,6 +1571,68 @@ xrt_result_t wivrn_session::get_roles(xrt_system_roles * out_roles)
 	return XRT_SUCCESS;
 }
 
+std::array<std::optional<XrPosef>, 2> wivrn_session::get_spacewarp_hand_poses(int64_t at_timestamp_ns)
+{
+	int32_t role_idx[2];
+	{
+		std::lock_guard lock(roles_mutex);
+		role_idx[0] = roles.left;
+		role_idx[1] = roles.right;
+	}
+
+	auto query_hand = [&](int hand, int32_t idx) -> std::optional<XrPosef> {
+		if (hand == 0)
+		{
+			if (idx == left_hand_interaction_index)
+				return left_hand_interaction.peek_grip_pose(at_timestamp_ns);
+			if (idx == left_controller_index or idx < 0)
+				return left_controller.peek_grip_pose(at_timestamp_ns);
+		}
+		else
+		{
+			if (idx == right_hand_interaction_index)
+				return right_hand_interaction.peek_grip_pose(at_timestamp_ns);
+			if (idx == right_controller_index or idx < 0)
+				return right_controller.peek_grip_pose(at_timestamp_ns);
+		}
+		if (idx >= 0 and idx < static_cast<int32_t>(static_xdev_count) and static_xdevs[idx])
+		{
+			xrt_device * dev = static_xdevs[idx];
+			for (uint32_t i = 0; i < dev->input_count; ++i)
+			{
+				const xrt_input_name name = dev->inputs[i].name;
+				if (XRT_GET_INPUT_TYPE(name) != XRT_INPUT_TYPE_POSE)
+					continue;
+				if (name == XRT_INPUT_GENERIC_PALM_POSE or
+				    name == XRT_INPUT_INDEX_GRIP_POSE or
+				    name == XRT_INPUT_TOUCH_GRIP_POSE or
+				    name == XRT_INPUT_VIVE_GRIP_POSE or
+				    name == XRT_INPUT_SIMPLE_GRIP_POSE)
+				{
+					xrt_space_relation rel{};
+					if (xrt_device_get_tracked_pose(dev, name, at_timestamp_ns, &rel) == XRT_SUCCESS)
+					{
+						constexpr int required = XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT;
+						if ((rel.relation_flags & required) == required)
+						{
+							const XrPosef p = xrt_cast(rel.pose);
+							const float q2 = p.orientation.x * p.orientation.x + p.orientation.y * p.orientation.y +
+							                 p.orientation.z * p.orientation.z + p.orientation.w * p.orientation.w;
+							if (std::isfinite(p.position.x) and std::isfinite(p.position.y) and std::isfinite(p.position.z) and
+							    std::isfinite(q2) and q2 >= 0.25f and q2 <= 4.0f)
+								return p;
+						}
+					}
+					break;
+				}
+			}
+		}
+		return std::nullopt;
+	};
+
+	return {query_hand(0, role_idx[0]), query_hand(1, role_idx[1])};
+}
+
 xrt_result_t wivrn_session::feature_inc(xrt_device_feature_type type)
 {
 	switch (type)

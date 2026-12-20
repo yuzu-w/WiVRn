@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -37,7 +38,7 @@ namespace ext_depth_ipc
 {
 
 inline constexpr uint32_t kShmMagic = 0x31445657u; // "WVD1"
-inline constexpr uint32_t kShmVersion = 1u;
+inline constexpr uint32_t kShmVersion = 2u;
 inline constexpr uint32_t kNumSlots = 4u;
 inline constexpr uint32_t kMaxDim = 512u;
 inline constexpr uint32_t kMaxPixels = kMaxDim * kMaxDim * 2u; // 524,288 uint16_t = 1,048,576 B
@@ -56,6 +57,16 @@ enum slot_flags : uint32_t
 	// the frame was submitted: the depth belongs to the application frame with that predicted
 	// display time (xrt_layer_data::timestamp of its projection layer)
 	slot_flag_app_display_time = 1u << 5,
+	slot_flag_camera_pose = 1u << 6,      // view_matrix[0..1] valid
+	slot_flag_detected_clip_z = 1u << 7,  // detected_near_z / detected_far_z valid
+};
+
+enum pose_flags : uint32_t
+{
+	pose_flag_verified_by_vp = 1u << 0,
+	pose_flag_left_handed_world = 1u << 1,
+	pose_flag_viewport_split = 1u << 2,
+	pose_flag_oblique_proj = 1u << 3,
 };
 
 // Server -> Producer control block (64 bytes, written ONLY by WiVRn server)
@@ -95,7 +106,7 @@ struct alignas(64) producer_header_t
 };
 static_assert(sizeof(producer_header_t) == 64);
 
-// Per-slot metadata header (64 bytes)
+// Per-slot metadata header (192 bytes, v2)
 struct alignas(64) depth_slot_header_t
 {
 	uint32_t state_seq; // seqlock: ODD = writer busy, EVEN (>0) = stable snapshot
@@ -112,8 +123,22 @@ struct alignas(64) depth_slot_header_t
 	float far_z[2];
 	uint32_t payload_bytes; // 2 * width * height * sizeof(uint16_t)
 	uint32_t reserved1;
+
+	// Row-major 3x4 World-to-View rigid matrix per eye: x_view = R * x_world + t
+	// (view space +X right, +Y up, -Z forward; det(R) may be -1 for Unity LH world)
+	float view_matrix[2][12]; // 64..159  (96 B)
+	uint32_t pose_flags;      // 160..163 (4 B)
+	float ipd_world;          // 164..167 (4 B) |p_R - p_L| in world units
+	float detected_near_z[2]; // 168..175 (8 B)
+	float detected_far_z[2];  // 176..183 (8 B); 0 when slot_flag_infinite_far is set
+	uint32_t reserved2[2];    // 184..191 (8 B)
 };
-static_assert(sizeof(depth_slot_header_t) == 64);
+static_assert(sizeof(depth_slot_header_t) == 192);
+static_assert(offsetof(depth_slot_header_t, view_matrix) == 64);
+static_assert(offsetof(depth_slot_header_t, pose_flags) == 160);
+static_assert(offsetof(depth_slot_header_t, ipd_world) == 164);
+static_assert(offsetof(depth_slot_header_t, detected_near_z) == 168);
+static_assert(offsetof(depth_slot_header_t, detected_far_z) == 176);
 
 struct alignas(64) depth_slot_t
 {
@@ -121,6 +146,8 @@ struct alignas(64) depth_slot_t
 	// Planar stereo quantized depth: Eye 0 [0..W*H), Eye 1 [W*H..2*W*H)
 	uint16_t pixels[kMaxPixels];
 };
+static_assert(offsetof(depth_slot_t, pixels) == 192);
+static_assert(sizeof(depth_slot_t) == 192 + kMaxPixels * sizeof(uint16_t));
 
 struct external_depth_shm
 {
@@ -169,6 +196,13 @@ public:
 		uint8_t precision_bits = spacewarp_default_precision_bits;
 		uint8_t flags = 0; // wivrn::spacewarp_flags bitmask
 		bool discontinuity_only = false;
+		bool has_camera_pose = false;
+		std::array<std::array<float, 12>, 2> view_matrix{};
+		uint32_t pose_flags = 0;
+		float ipd_world = 0.0f;
+		bool has_detected_clip_z = false;
+		std::array<float, 2> detected_near_z{};
+		std::array<float, 2> detected_far_z{};
 		std::vector<uint16_t> pixels;
 	};
 
@@ -244,6 +278,11 @@ public:
 	{
 		return rejected_count;
 	}
+
+	// Event-driven wakeup for external pairing workers (safe to call without holding compositor depth_mutex)
+	uint64_t notify_generation() noexcept;
+	void wait_for_notify(uint64_t seen_gen, std::chrono::microseconds max_wait) noexcept;
+	void cancel_waits() noexcept;
 
 private:
 	config cfg;

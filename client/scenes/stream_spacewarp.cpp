@@ -31,9 +31,9 @@
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <glm/glm.hpp>
-#include <glm/gtc/packing.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -42,18 +42,53 @@
 
 namespace
 {
-struct spacewarp_push_constants
+constexpr uint32_t kCylinderSegments = 16;
+
+// Must match std140 eye_params_t / frame_ubo_t in spacewarp.glsl and spacewarp_depth.frag.glsl
+struct spacewarp_eye_ubo
 {
-	glm::mat4 prev_clip_from_cur_view; // offset   0, size 64
-	glm::vec4 cur_tan_lr_tb;           // offset  64, size 16: (tan(L), tan(R), tan(U), tan(D))
-	glm::vec4 depth_params;            // offset  80, size 16: const: (near_z, far_z, const_depth_m, log2(far_z / near_z)), real: (out_near, out_far, enc_near, enc_far)
-	glm::vec4 mv_scale;                // offset  96, size 16: (scale_x, scale_y, scale_z, const_ndc_z), w = 0 for real depth
-	uint32_t packed;                   // offset 112, size  4: view_index | depth_mode << 8 | flags << 16 (flags bit 0 = frame_skip)
-	uint32_t min_depth_bits;           // offset 116, size  4: float, real-depth floor (m)
-	uint32_t residual_scale;           // offset 120, size  4: packHalf2x16(NDC per residual SNORM unit, x / y), 0 = no residual
-	uint32_t luma_size;                // offset 124, size  4: residual luma width | height << 16
+	glm::mat4 prev_clip_from_cur_view;           // offset   0 (64 B)
+	glm::vec4 cur_tan_lr_tb;                     // offset  64 (16 B): (tan(L), tan(R), tan(U), tan(D))
+	glm::vec4 depth_params;                      // offset  80 (16 B): const=(zn, zf, const_d, const_ndc_z), real=(out_zn, out_zf, enc_zn, enc_zf)
+	glm::vec4 depth_precomp;                     // offset  96 (16 B): (log2(enc_zf/enc_zn)/65535, out_zf/(out_zf-out_zn), (out_zf*out_zn)/(out_zf-out_zn), max(out_zn, min_depth_m))
+	glm::vec4 hand_uv_aabb[2];                   // offset 112 (32 B): [u_min, v_min, u_max, v_max]
+	glm::mat4 cur_hand_from_cur_view[2];         // offset 144 (128 B)
+	glm::mat4 prev_clip_from_cur_view_hand[2];   // offset 272 (128 B)
 };
-static_assert(sizeof(spacewarp_push_constants) == 128);
+static_assert(sizeof(spacewarp_eye_ubo) == 400);
+
+struct spacewarp_frame_ubo
+{
+	spacewarp_eye_ubo eyes[2];                   // offset   0 (800 B)
+	glm::vec4 mv_scale;                          // offset 800 (16 B): (scale_x, scale_y, scale_z, 0)
+	glm::vec4 tex_params;                        // offset 816 (16 B): (depth_w, depth_h, res_uv_scale_x, res_uv_scale_y)
+	glm::vec4 residual_and_hand_xy;              // offset 832 (16 B): (res_scale_x, res_scale_y, hand_center_x, hand_center_y)
+	glm::vec4 hand_inv_r2_and_cz;                // offset 848 (16 B): (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
+	glm::uvec4 control;                          // offset 864 (16 B): (depth_mode, flags, hand_mask, reserved)
+};
+static_assert(sizeof(spacewarp_frame_ubo) == 880);
+
+// Must match std140 overlay_entry_t / overlay_ubo_t in spacewarp_overlay.glsl
+struct spacewarp_overlay_entry_ubo
+{
+	glm::mat4 cur_clip_from_local[2];            // offset   0 (128 B)
+	glm::mat4 prev_clip_from_local[2];           // offset 128 (128 B)
+	glm::vec4 geom_params;                       // offset 256 (16 B): quad=(w, h, 0, 0), cyl=(r, angle, half_h, 0)
+	glm::uvec4 meta;                             // offset 272 (16 B): (kind, eye_mask, cyl_segments, 0)
+};
+static_assert(sizeof(spacewarp_overlay_entry_ubo) == 288);
+
+struct spacewarp_overlay_ubo
+{
+	glm::vec4 mv_scale;                          // offset 0 (16 B)
+	spacewarp_overlay_entry_ubo entries[wivrn::to_headset::spacewarp_data_shard::max_overlays];
+};
+static_assert(sizeof(spacewarp_overlay_ubo) == 16 + 288 * wivrn::to_headset::spacewarp_data_shard::max_overlays);
+
+vk::DeviceSize align_up(vk::DeviceSize value, vk::DeviceSize alignment)
+{
+	return (value + alignment - 1) & ~(alignment - 1);
+}
 
 vk::ImageAspectFlags depth_attachment_aspect(vk::Format format)
 {
@@ -123,15 +158,49 @@ glm::dvec3 to_dvec3(const XrVector3f & v)
 	        static_cast<double>(v.z));
 }
 
-bool pose_jump_exceeded(const XrPosef & prev, const XrPosef & cur)
+bool pose_jump_exceeded(const XrPosef & prev, const XrPosef & cur, double max_dist = 0.5, double max_angle_deg = 45.0)
 {
 	const double dist = glm::length(to_dvec3(cur.position) - to_dvec3(prev.position));
-	if (dist > 0.5)
+	if (dist > max_dist)
 		return true;
 
 	const double dot = std::clamp(std::abs(glm::dot(to_dquat(prev.orientation), to_dquat(cur.orientation))), 0.0, 1.0);
 	const double angle = 2.0 * std::acos(dot);
+	return angle > glm::radians(max_angle_deg);
+}
+
+bool app_delta_jump_exceeded(const XrPosef & delta)
+{
+	const double dist = glm::length(to_dvec3(delta.position));
+	if (dist > 2.0)
+		return true;
+
+	const double angle = 2.0 * std::acos(std::clamp(std::abs(to_dquat(delta.orientation).w), 0.0, 1.0));
 	return angle > glm::radians(45.0);
+}
+
+XrPosef invert_pose(const XrPosef & p)
+{
+	const glm::dquat q_inv = glm::conjugate(to_dquat(p.orientation));
+	const glm::dvec3 pos_inv = -(q_inv * to_dvec3(p.position));
+	return XrPosef{
+	        .orientation = {float(q_inv.x), float(q_inv.y), float(q_inv.z), float(q_inv.w)},
+	        .position = {float(pos_inv.x), float(pos_inv.y), float(pos_inv.z)},
+	};
+}
+
+XrPosef midpoint_pose(const XrPosef & left, const XrPosef & right)
+{
+	glm::dquat q0 = to_dquat(left.orientation);
+	glm::dquat q1 = to_dquat(right.orientation);
+	if (glm::dot(q0, q1) < 0.0)
+		q1 = -q1;
+	const glm::dquat q = glm::normalize(q0 + q1);
+	const glm::dvec3 p = 0.5 * (to_dvec3(left.position) + to_dvec3(right.position));
+	return XrPosef{
+	        .orientation = {float(q.x), float(q.y), float(q.z), float(q.w)},
+	        .position = {float(p.x), float(p.y), float(p.z)},
+	};
 }
 
 bool is_identity_pose(const XrPosef & p)
@@ -201,6 +270,73 @@ glm::vec3 compute_mv_scale(uint32_t mv_flip)
 	if (mv_flip & 0x10u)
 		s.z *= 2.0f;
 	return s;
+}
+
+// Projects a local bounding box (center +/- radii) from hand space into eye UV space [u_min, v_min, u_max, v_max].
+// Returns (2, 2, -1, -1) if completely off-screen/behind the eye.
+glm::vec4 project_hand_uv_aabb(
+        const glm::dmat4 & cur_view_from_hand,
+        const glm::dmat4 & cur_proj,
+        const glm::dvec3 & center,
+        const glm::dvec3 & radii)
+{
+	const glm::vec4 disabled(2.0f, 2.0f, -1.0f, -1.0f);
+	bool any_in_front = false;
+	bool any_near_or_behind = false;
+	double u_min = 1e9, v_min = 1e9, u_max = -1e9, v_max = -1e9;
+
+	for (int sx: {-1, 1})
+	{
+		for (int sy: {-1, 1})
+		{
+			for (int sz: {-1, 1})
+			{
+				const glm::dvec4 corner(
+				        center.x + sx * radii.x,
+				        center.y + sy * radii.y,
+				        center.z + sz * radii.z,
+				        1.0);
+				const glm::dvec4 view_p = cur_view_from_hand * corner;
+				if (view_p.z >= -0.02)
+				{
+					any_near_or_behind = true;
+					continue;
+				}
+				any_in_front = true;
+				const glm::dvec4 clip = cur_proj * view_p;
+				if (clip.w <= 1e-4)
+				{
+					any_near_or_behind = true;
+					continue;
+				}
+				const double u = (clip.x / clip.w) * 0.5 + 0.5;
+				const double v = (clip.y / clip.w) * 0.5 + 0.5;
+				u_min = std::min(u_min, u);
+				u_max = std::max(u_max, u);
+				v_min = std::min(v_min, v);
+				v_max = std::max(v_max, v);
+			}
+		}
+	}
+
+	if (not any_in_front)
+		return disabled;
+	if (any_near_or_behind)
+		return glm::vec4(0.0f, 0.0f, 1.0f, 1.0f);
+
+	constexpr double pad = 0.01;
+	u_min -= pad;
+	v_min -= pad;
+	u_max += pad;
+	v_max += pad;
+	if (u_max < 0.0 or u_min > 1.0 or v_max < 0.0 or v_min > 1.0)
+		return disabled;
+
+	return glm::vec4(
+	        float(std::clamp(u_min, 0.0, 1.0)),
+	        float(std::clamp(v_min, 0.0, 1.0)),
+	        float(std::clamp(u_max, 0.0, 1.0)),
+	        float(std::clamp(v_max, 0.0, 1.0)));
 }
 } // namespace
 
@@ -303,6 +439,13 @@ stream_spacewarp::stream_spacewarp(
 	live_force_const_depth_ = env<bool>("spacewarp_force_const_depth").value_or(false);
 	live_min_depth_m_ = std::max(env<float>("spacewarp_min_depth_m").value_or(default_min_depth_m), 0.0f);
 	live_depth_scale_ = std::clamp(env<float>("spacewarp_depth_scale").value_or(1.0f), 0.01f, 100.0f);
+	live_residual_ = env<bool>("spacewarp_residual").value_or(true);
+	live_residual_scale_ = std::clamp(env<float>("spacewarp_residual_scale").value_or(1.0f), -4.0f, 4.0f);
+	live_app_delta_mode_ = std::min(env<uint32_t>("spacewarp_app_delta_mode").value_or(1u), 3u);
+	live_gpu_boost_ = env<bool>("spacewarp_gpu_boost").value_or(true);
+	live_overlay_mask_ = env<bool>("spacewarp_overlay_mask").value_or(true);
+	live_hands_ = env<bool>("spacewarp_hands").value_or(true);
+	live_hand_radius_ = std::clamp(env<float>("spacewarp_hand_radius").value_or(1.0f), 0.25f, 3.0f);
 
 	// Negotiate MV & Depth formats against both xrEnumerateSwapchainFormats and Vulkan attachment features
 	const auto xr_formats = session.get_swapchain_formats();
@@ -322,14 +465,22 @@ stream_spacewarp::stream_spacewarp(
 	if (mv_format_ == vk::Format::eUndefined)
 		throw std::runtime_error("XR_FB_space_warp requires VK_FORMAT_R16G16B16A16_SFLOAT swapchain format");
 
-	constexpr std::array depth_candidates{
+	const bool prefer_d16 = env<bool>("spacewarp_depth_d16").value_or(false);
+	const std::array depth_candidates_d32{
 	        vk::Format::eD32Sfloat,
 	        vk::Format::eD24UnormS8Uint,
 	        vk::Format::eX8D24UnormPack32,
 	        vk::Format::eD32SfloatS8Uint,
 	        vk::Format::eD16Unorm,
 	};
-	for (vk::Format fmt: depth_candidates)
+	const std::array depth_candidates_d16{
+	        vk::Format::eD16Unorm,
+	        vk::Format::eD32Sfloat,
+	        vk::Format::eD24UnormS8Uint,
+	        vk::Format::eX8D24UnormPack32,
+	        vk::Format::eD32SfloatS8Uint,
+	};
+	for (vk::Format fmt: prefer_d16 ? depth_candidates_d16 : depth_candidates_d32)
 	{
 		if (utils::contains(xr_formats, fmt) and
 		    (physical_device.getFormatProperties(fmt).optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment))
@@ -369,7 +520,7 @@ stream_spacewarp::stream_spacewarp(
 	        false,
 	        false);
 
-	spdlog::info("Initialized XR_FB_space_warp: {}x{}, MV={} ({} images), Depth={} ({} images)",
+	spdlog::info("Initialized XR_FB_space_warp (multiview): {}x{}, MV={} ({} images), Depth={} ({} images)",
 	             mv_extent.width,
 	             mv_extent.height,
 	             vk::to_string(mv_format_),
@@ -377,7 +528,7 @@ stream_spacewarp::stream_spacewarp(
 	             vk::to_string(depth_format_),
 	             depth_swapchain.images().size());
 
-	// Combined single-pass RenderPass (Color = MV, Depth = Depth)
+	// Single multiview RenderPass covering both eyes (Color = MV, Depth = Depth)
 	std::array attachments{
 	        vk::AttachmentDescription{
 	                .format = mv_format_,
@@ -444,41 +595,86 @@ stream_spacewarp::stream_spacewarp(
 	        },
 	};
 
-	vk::RenderPassCreateInfo rp_info{
-	        .attachmentCount = static_cast<uint32_t>(attachments.size()),
-	        .pAttachments = attachments.data(),
-	        .subpassCount = 1,
-	        .pSubpasses = &subpass,
-	        .dependencyCount = static_cast<uint32_t>(dependencies.size()),
-	        .pDependencies = dependencies.data(),
+	const uint32_t view_mask = (1u << view_count) - 1u;
+	const uint32_t correlation_mask = view_mask;
+	vk::StructureChain rp_chain{
+	        vk::RenderPassCreateInfo{
+	                .attachmentCount = static_cast<uint32_t>(attachments.size()),
+	                .pAttachments = attachments.data(),
+	                .subpassCount = 1,
+	                .pSubpasses = &subpass,
+	                .dependencyCount = static_cast<uint32_t>(dependencies.size()),
+	                .pDependencies = dependencies.data(),
+	        },
+	        vk::RenderPassMultiviewCreateInfo{
+	                .subpassCount = 1,
+	                .pViewMasks = &view_mask,
+	                .correlationMaskCount = 1,
+	                .pCorrelationMasks = &correlation_mask,
+	        },
 	};
-	renderpass = vk::raii::RenderPass(device, rp_info);
+	renderpass = vk::raii::RenderPass(device, rp_chain.get<vk::RenderPassCreateInfo>());
 
-	// Pipeline layout (128 B push constants, zero descriptors for Stage 1)
-	vk::PushConstantRange pc_range{
+	// Allocate double-buffered host-visible UBO (frame_ubo at 0, overlay_ubo at overlay_ubo_offset_)
+	const vk::DeviceSize ubo_align = std::max<vk::DeviceSize>(
+	        256,
+	        physical_device.getProperties().limits.minUniformBufferOffsetAlignment);
+	overlay_ubo_offset_ = align_up(sizeof(spacewarp_frame_ubo), ubo_align);
+	const vk::DeviceSize ubo_total_bytes = overlay_ubo_offset_ + sizeof(spacewarp_overlay_ubo);
+	for (auto & ubo: ubo_slots)
+	{
+		ubo = buffer_allocation(
+		        device,
+		        vk::BufferCreateInfo{
+		                .size = ubo_total_bytes,
+		                .usage = vk::BufferUsageFlagBits::eUniformBuffer,
+		        },
+		        VmaAllocationCreateInfo{
+		                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+		                .usage = VMA_MEMORY_USAGE_AUTO,
+		        },
+		        "spacewarp multiview ubo");
+	}
+
+	// Stage 1 / frame_skip pipeline layout (binding 0 = frame UBO, push descriptors)
+	const vk::DescriptorSetLayoutBinding ubo_binding{
+	        .binding = 0,
+	        .descriptorType = vk::DescriptorType::eUniformBuffer,
+	        .descriptorCount = 1,
 	        .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-	        .offset = 0,
-	        .size = sizeof(spacewarp_push_constants),
 	};
-	vk::PipelineLayoutCreateInfo layout_info{
-	        .setLayoutCount = 0,
-	        .pSetLayouts = nullptr,
-	        .pushConstantRangeCount = 1,
-	        .pPushConstantRanges = &pc_range,
-	};
-	pipeline_layout = vk::raii::PipelineLayout(device, layout_info);
+	const_ds_layout = vk::raii::DescriptorSetLayout(
+	        device,
+	        vk::DescriptorSetLayoutCreateInfo{
+	                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+	                .bindingCount = 1,
+	                .pBindings = &ubo_binding,
+	        });
+	{
+		vk::DescriptorSetLayout set_layout = *const_ds_layout;
+		pipeline_layout = vk::raii::PipelineLayout(
+		        device,
+		        vk::PipelineLayoutCreateInfo{
+		                .setLayoutCount = 1,
+		                .pSetLayouts = &set_layout,
+		                .pushConstantRangeCount = 0,
+		                .pPushConstantRanges = nullptr,
+		        });
+	}
 
 	auto vertex_shader = load_shader(device, "spacewarp.vert");
 	auto fragment_shader = load_shader(device, "spacewarp.frag");
 
-	// Both pipelines share everything but the fragment shader and the layout
-	auto make_pipeline = [&](vk::ShaderModule frag, vk::PipelineLayout layout) {
+	auto make_pipeline = [&](vk::ShaderModule vert,
+	                         vk::ShaderModule frag,
+	                         vk::PipelineLayout layout,
+	                         vk::CullModeFlags cull_mode) {
 		vk::pipeline_builder pipeline_info{
 		        .flags = {},
 		        .Stages = {
 		                {
 		                        .stage = vk::ShaderStageFlagBits::eVertex,
-		                        .module = *vertex_shader,
+		                        .module = vert,
 		                        .pName = "main",
 		                },
 		                {
@@ -507,7 +703,8 @@ stream_spacewarp::stream_spacewarp(
 		        }},
 		        .RasterizationState = {{
 		                .polygonMode = vk::PolygonMode::eFill,
-		                .cullMode = vk::CullModeFlagBits::eNone,
+		                .cullMode = cull_mode,
+		                .frontFace = vk::FrontFace::eCounterClockwise,
 		                .lineWidth = 1.0f,
 		        }},
 		        .MultisampleState = {{
@@ -535,7 +732,35 @@ stream_spacewarp::stream_spacewarp(
 		return device.createGraphicsPipeline(application::get_pipeline_cache(), pipeline_info);
 	};
 
-	pipeline_const = make_pipeline(*fragment_shader, *pipeline_layout);
+	pipeline_const = make_pipeline(*vertex_shader, *fragment_shader, *pipeline_layout, vk::CullModeFlagBits::eNone);
+
+	// 3D overlay pipeline (quad / cylinder layers drawn in OpenXR painter's order in the same RenderPass)
+	overlay_ds_layout = vk::raii::DescriptorSetLayout(
+	        device,
+	        vk::DescriptorSetLayoutCreateInfo{
+	                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+	                .bindingCount = 1,
+	                .pBindings = &ubo_binding,
+	        });
+	{
+		vk::DescriptorSetLayout set_layout = *overlay_ds_layout;
+		vk::PushConstantRange ov_pc{
+		        .stageFlags = vk::ShaderStageFlagBits::eVertex,
+		        .offset = 0,
+		        .size = sizeof(uint32_t),
+		};
+		pipeline_layout_overlay = vk::raii::PipelineLayout(
+		        device,
+		        vk::PipelineLayoutCreateInfo{
+		                .setLayoutCount = 1,
+		                .pSetLayouts = &set_layout,
+		                .pushConstantRangeCount = 1,
+		                .pPushConstantRanges = &ov_pc,
+		        });
+		auto ov_vert = load_shader(device, "spacewarp_overlay.vert");
+		auto ov_frag = load_shader(device, "spacewarp_overlay.frag");
+		pipeline_overlay = make_pipeline(*ov_vert, *ov_frag, *pipeline_layout_overlay, vk::CullModeFlagBits::eBack);
+	}
 
 	// Stage 2 real-depth pipeline: optional, Stage 1 constant depth keeps working without it
 	try
@@ -573,14 +798,15 @@ stream_spacewarp::stream_spacewarp(
 		allocate_flow_slot(flow_dummy, 1, 1);
 
 		std::array bindings{
+		        ubo_binding,
 		        vk::DescriptorSetLayoutBinding{
-		                .binding = 0,
+		                .binding = 1,
 		                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
 		                .descriptorCount = 1,
 		                .stageFlags = vk::ShaderStageFlagBits::eFragment,
 		        },
 		        vk::DescriptorSetLayoutBinding{
-		                .binding = 1,
+		                .binding = 2,
 		                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
 		                .descriptorCount = 1,
 		                .stageFlags = vk::ShaderStageFlagBits::eFragment,
@@ -600,14 +826,17 @@ stream_spacewarp::stream_spacewarp(
 		        vk::PipelineLayoutCreateInfo{
 		                .setLayoutCount = 1,
 		                .pSetLayouts = &set_layout,
-		                .pushConstantRangeCount = 1,
-		                .pPushConstantRanges = &pc_range,
+		                .pushConstantRangeCount = 0,
+		                .pPushConstantRanges = nullptr,
 		        });
 
 		auto depth_fragment_shader = load_shader(device, "spacewarp_depth.frag");
-		pipeline_depth = make_pipeline(*depth_fragment_shader, *pipeline_layout_depth);
+		pipeline_depth = make_pipeline(*vertex_shader, *depth_fragment_shader, *pipeline_layout_depth, vk::CullModeFlagBits::eNone);
 		depth_path_available_ = true;
-		spdlog::info("XR_FB_space_warp real-depth pipeline ready (R16_UINT 2-layer, force_const_depth={})", live_force_const_depth_);
+		spdlog::info("XR_FB_space_warp real-depth pipeline ready (multiview R16_UINT 2-layer, force_const_depth={}, overlays={}, hands={})",
+		             live_force_const_depth_,
+		             live_overlay_mask_,
+		             live_hands_);
 	}
 	catch (std::exception & e)
 	{
@@ -621,57 +850,51 @@ stream_spacewarp::stream_spacewarp(
 		depth_path_available_ = false;
 	}
 
-	// Pre-create per-eye 2D slice ImageViews for both swapchains
+	// Pre-create 2-layer e2DArray ImageViews for both swapchains (multiview)
 	const auto & mv_images = mv_swapchain.images();
-	mv_image_views.reserve(mv_images.size() * view_count);
+	mv_image_views.reserve(mv_images.size());
 	for (vk::Image img: mv_images)
 	{
-		for (uint32_t view = 0; view < view_count; ++view)
-		{
-			mv_image_views.emplace_back(
-			        device,
-			        vk::ImageViewCreateInfo{
-			                .image = img,
-			                .viewType = vk::ImageViewType::e2D,
-			                .format = mv_format_,
-			                .subresourceRange = {
-			                        .aspectMask = vk::ImageAspectFlagBits::eColor,
-			                        .baseMipLevel = 0,
-			                        .levelCount = 1,
-			                        .baseArrayLayer = view,
-			                        .layerCount = 1,
-			                },
-			        });
-		}
+		mv_image_views.emplace_back(
+		        device,
+		        vk::ImageViewCreateInfo{
+		                .image = img,
+		                .viewType = vk::ImageViewType::e2DArray,
+		                .format = mv_format_,
+		                .subresourceRange = {
+		                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+		                        .baseMipLevel = 0,
+		                        .levelCount = 1,
+		                        .baseArrayLayer = 0,
+		                        .layerCount = view_count,
+		                },
+		        });
 	}
 
 	const vk::ImageAspectFlags depth_aspect = depth_attachment_aspect(depth_format_);
 	const auto & depth_images = depth_swapchain.images();
-	depth_image_views.reserve(depth_images.size() * view_count);
+	depth_image_views.reserve(depth_images.size());
 	for (vk::Image img: depth_images)
 	{
-		for (uint32_t view = 0; view < view_count; ++view)
-		{
-			depth_image_views.emplace_back(
-			        device,
-			        vk::ImageViewCreateInfo{
-			                .image = img,
-			                .viewType = vk::ImageViewType::e2D,
-			                .format = depth_format_,
-			                .subresourceRange = {
-			                        .aspectMask = depth_aspect,
-			                        .baseMipLevel = 0,
-			                        .levelCount = 1,
-			                        .baseArrayLayer = view,
-			                        .layerCount = 1,
-			                },
-			        });
-		}
+		depth_image_views.emplace_back(
+		        device,
+		        vk::ImageViewCreateInfo{
+		                .image = img,
+		                .viewType = vk::ImageViewType::e2DArray,
+		                .format = depth_format_,
+		                .subresourceRange = {
+		                        .aspectMask = depth_aspect,
+		                        .baseMipLevel = 0,
+		                        .levelCount = 1,
+		                        .baseArrayLayer = 0,
+		                        .layerCount = view_count,
+		                },
+		        });
 	}
 
-	// Lazily populated (mv_idx, depth_idx, view) framebuffer cache
-	framebuffers.reserve(mv_images.size() * depth_images.size() * view_count);
-	for (size_t i = 0; i < mv_images.size() * depth_images.size() * view_count; ++i)
+	// Lazily populated (mv_idx, depth_idx) multiview framebuffer cache
+	framebuffers.reserve(mv_images.size() * depth_images.size());
+	for (size_t i = 0; i < mv_images.size() * depth_images.size(); ++i)
 		framebuffers.emplace_back(nullptr);
 }
 
@@ -704,6 +927,11 @@ void stream_spacewarp::poll_live_properties()
 	const float new_depth_scale = std::clamp(env<float>("spacewarp_depth_scale").value_or(1.0f), 0.01f, 100.0f);
 	const bool new_residual = env<bool>("spacewarp_residual").value_or(true);
 	const float new_residual_scale = std::clamp(env<float>("spacewarp_residual_scale").value_or(1.0f), -4.0f, 4.0f);
+	const uint32_t new_app_delta_mode = std::min(env<uint32_t>("spacewarp_app_delta_mode").value_or(1u), 3u);
+	const bool new_gpu_boost = env<bool>("spacewarp_gpu_boost").value_or(true);
+	const bool new_overlay_mask = env<bool>("spacewarp_overlay_mask").value_or(true);
+	const bool new_hands = env<bool>("spacewarp_hands").value_or(true);
+	const float new_hand_radius = std::clamp(env<float>("spacewarp_hand_radius").value_or(1.0f), 0.25f, 3.0f);
 
 	if (new_enabled != live_enabled_ or
 	    new_mv_flip != live_mv_flip_ or
@@ -715,7 +943,12 @@ void stream_spacewarp::poll_live_properties()
 	    new_min_depth != live_min_depth_m_ or
 	    new_depth_scale != live_depth_scale_ or
 	    new_residual != live_residual_ or
-	    new_residual_scale != live_residual_scale_)
+	    new_residual_scale != live_residual_scale_ or
+	    new_app_delta_mode != live_app_delta_mode_ or
+	    new_gpu_boost != live_gpu_boost_ or
+	    new_overlay_mask != live_overlay_mask_ or
+	    new_hands != live_hands_ or
+	    new_hand_radius != live_hand_radius_)
 	{
 		spdlog::info("XR_FB_space_warp live config update: enabled={}, mv_flip={}, const_depth_m={:.3f}, nearZ={:.3f}, farZ={:.1f}, force_skip={}, force_const_depth={}, min_depth_m={:.3f}, depth_scale={:.3f}",
 		             new_enabled,
@@ -727,9 +960,21 @@ void stream_spacewarp::poll_live_properties()
 		             new_force_const_depth,
 		             new_min_depth,
 		             new_depth_scale);
-		spdlog::info("XR_FB_space_warp live config update: residual={}, residual_scale={:.2f}", new_residual, new_residual_scale);
+		spdlog::info("XR_FB_space_warp live config update: residual={}, residual_scale={:.2f}, app_delta_mode={}, gpu_boost={}, overlay_mask={}, hands={}, hand_radius={:.2f}",
+		             new_residual,
+		             new_residual_scale,
+		             new_app_delta_mode,
+		             new_gpu_boost,
+		             new_overlay_mask,
+		             new_hands,
+		             new_hand_radius);
 		live_residual_ = new_residual;
 		live_residual_scale_ = new_residual_scale;
+		live_app_delta_mode_ = new_app_delta_mode;
+		live_gpu_boost_ = new_gpu_boost;
+		live_overlay_mask_ = new_overlay_mask;
+		live_hands_ = new_hands;
+		live_hand_radius_ = new_hand_radius;
 		live_force_const_depth_ = new_force_const_depth;
 		live_min_depth_m_ = new_min_depth;
 		live_depth_scale_ = new_depth_scale;
@@ -746,6 +991,8 @@ void stream_spacewarp::poll_live_properties()
 void stream_spacewarp::reset_history()
 {
 	history.valid = false;
+	history.hands = {};
+	history.overlays.clear();
 }
 
 stream_spacewarp::acquired_frame stream_spacewarp::acquire()
@@ -809,7 +1056,7 @@ stream_spacewarp::depth_input stream_spacewarp::select_depth(const wivrn::decode
 
 stream_spacewarp::depth_upload_slot & stream_spacewarp::prepare_depth_slot(const wivrn::decoded_depth_frame & frame)
 {
-	// Same decoded frame as an already uploaded slot (repeated video frame): reuse it
+	// Same decoded frame as an already uploaded slot: reuse it
 	for (auto & slot: depth_slots)
 	{
 		if (slot.has_content and slot.frame_ptr == &frame and slot.frame_idx == frame.frame_idx and
@@ -914,9 +1161,10 @@ void stream_spacewarp::record_depth_upload(vk::raii::CommandBuffer & cmd, depth_
 	        .layerCount = view_count,
 	};
 
-	// Previous contents are discarded; wait for any earlier fragment shader read
+	// Previous submission already completed on the fence; use eTopOfPipe so this layout transition
+	// and DMA copy never stalls preceding defoveator fragment shader work in the same command buffer.
 	cmd.pipelineBarrier(
-	        vk::PipelineStageFlagBits::eFragmentShader,
+	        vk::PipelineStageFlagBits::eTopOfPipe,
 	        vk::PipelineStageFlagBits::eTransfer,
 	        {},
 	        {},
@@ -1067,7 +1315,7 @@ void stream_spacewarp::record_flow_upload(vk::raii::CommandBuffer & cmd, flow_up
 	};
 
 	cmd.pipelineBarrier(
-	        vk::PipelineStageFlagBits::eFragmentShader,
+	        vk::PipelineStageFlagBits::eTopOfPipe,
 	        vk::PipelineStageFlagBits::eTransfer,
 	        {},
 	        {},
@@ -1127,16 +1375,16 @@ void stream_spacewarp::record_flow_upload(vk::raii::CommandBuffer & cmd, flow_up
 	slot.pending_copy = false;
 }
 
-vk::Framebuffer stream_spacewarp::get_framebuffer(int mv_idx, int depth_idx, uint32_t view)
+vk::Framebuffer stream_spacewarp::get_framebuffer(int mv_idx, int depth_idx)
 {
 	const size_t depth_count = depth_swapchain.images().size();
-	const size_t fb_idx = (static_cast<size_t>(mv_idx) * depth_count + static_cast<size_t>(depth_idx)) * view_count + view;
+	const size_t fb_idx = static_cast<size_t>(mv_idx) * depth_count + static_cast<size_t>(depth_idx);
 	auto & fb = framebuffers[fb_idx];
 	if (not *fb)
 	{
 		std::array attachments{
-		        *mv_image_views[static_cast<size_t>(mv_idx) * view_count + view],
-		        *depth_image_views[static_cast<size_t>(depth_idx) * view_count + view],
+		        *mv_image_views[static_cast<size_t>(mv_idx)],
+		        *depth_image_views[static_cast<size_t>(depth_idx)],
 		};
 		vk::FramebufferCreateInfo fb_info{
 		        .renderPass = *renderpass,
@@ -1144,7 +1392,7 @@ vk::Framebuffer stream_spacewarp::get_framebuffer(int mv_idx, int depth_idx, uin
 		        .pAttachments = attachments.data(),
 		        .width = static_cast<uint32_t>(mv_extent.width),
 		        .height = static_cast<uint32_t>(mv_extent.height),
-		        .layers = 1,
+		        .layers = 1, // Multiview uses layers = 1 with 2-layer e2DArray attachments
 		};
 		fb = vk::raii::Framebuffer(device, fb_info);
 	}
@@ -1159,8 +1407,7 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 	assert(acquired.mv_index() >= 0 and static_cast<size_t>(acquired.mv_index()) < mv_swapchain.images().size());
 	assert(acquired.depth_index() >= 0 and static_cast<size_t>(acquired.depth_index()) < depth_swapchain.images().size());
 
-	// Effective depth source: real depth needs the pipeline and a complete decoded frame,
-	// otherwise fall back to Stage 1 constant depth (and skip synthesis for this frame)
+	// 1. Validate real depth availability (CPU metadata only; defer staging memcpy until after frame_skip check)
 	const wivrn::decoded_depth_frame * real_depth = nullptr;
 	if (input.depth.mode != depth_encoding::constant_meters and depth_path_available_ and input.depth.frame)
 	{
@@ -1170,10 +1417,175 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 			real_depth = &f;
 	}
 
-	// Lazy image/staging allocation + CPU copy, before anything is recorded into cmd.
-	// An allocation failure permanently disables real depth instead of failing every frame.
+	depth_encoding logical_depth_mode = real_depth ? input.depth.mode : depth_encoding::constant_meters;
+	bool depth_fallback = input.depth.mode != depth_encoding::constant_meters and not real_depth;
+
+	// 2. Validate poses & FOVs and evaluate frame_skip BEFORE doing any CPU->GPU uploads
+	const bool poses_valid =
+	        input.eye_frames_match and
+	        is_pose_valid(input.pose[0]) and is_pose_valid(input.pose[1]) and
+	        is_fov_valid(input.fov[0]) and is_fov_valid(input.fov[1]) and
+	        (not input.app_delta or is_pose_valid(input.app_delta->pose));
+
+	bool frame_skip = false;
+	bool update_history = false;
+	skip_reason reason = skip_reason::none;
+
+	if (not poses_valid)
+	{
+		frame_skip = true;
+		reason = skip_reason::invalid_poses;
+		history.valid = false; // Never poison history with invalid data
+	}
+	else if (input.repeated_frame or (history.valid and input.frame_index == history.frame_index))
+	{
+		// Duplicate video frame -> skip synthesis, preserve last unique history
+		frame_skip = true;
+		reason = skip_reason::repeated;
+		update_history = false;
+	}
+	else
+	{
+		update_history = true;
+
+		if (not history.valid)
+		{
+			frame_skip = true;
+			reason = skip_reason::first_frame;
+		}
+		else if (input.external_discontinuity)
+		{
+			frame_skip = true;
+			reason = skip_reason::ext_disc;
+		}
+		else if (input.depth.discontinuity)
+		{
+			frame_skip = true;
+			reason = skip_reason::depth_disc;
+		}
+		else if (depth_fallback)
+		{
+			frame_skip = true;
+			reason = skip_reason::depth_fallback;
+		}
+		else if (live_force_skip_)
+		{
+			frame_skip = true;
+			reason = skip_reason::force_skip;
+		}
+		else if (logical_depth_mode != history.depth_mode or
+		         input.cropped != history.cropped or
+		         input.use_alpha != history.use_alpha or
+		         std::abs(input.height_offset - history.height_offset) > 1e-4f)
+		{
+			frame_skip = true;
+			reason = skip_reason::config_change;
+		}
+		else
+		{
+			// Check monotonicity & index gap.
+			// Allow a 1-ID server skip (gap == 2) only when display dt is a single normal step
+			// and app_delta (if present) still references history.frame_index.
+			if (input.frame_index <= history.frame_index)
+			{
+				frame_skip = true;
+				reason = skip_reason::idx_gap;
+			}
+			else if (input.frame_index - history.frame_index > 1)
+			{
+				const XrDuration single_step_max =
+				        (input.predicted_display_period > 0)
+				                ? input.predicted_display_period * std::max<uint32_t>(1u, input.fps_divider) * 3 / 2
+				                : 0;
+				const XrDuration dt = (history.display_time > 0) ? (input.predicted_display_time - history.display_time) : 0;
+				const bool single_step_ok =
+				        (input.frame_index - history.frame_index == 2) and
+				        single_step_max > 0 and dt > 0 and dt <= single_step_max and
+				        (not input.app_delta or input.app_delta->prev_frame_idx == history.frame_index);
+				if (not single_step_ok)
+				{
+					frame_skip = true;
+					reason = skip_reason::idx_gap;
+				}
+			}
+
+			if (not frame_skip and input.predicted_display_period > 0 and history.display_time > 0)
+			{
+				const XrDuration max_dt = input.predicted_display_period * std::max<uint32_t>(1u, input.fps_divider) * 5 / 2;
+				const XrDuration dt = input.predicted_display_time - history.display_time;
+				if (dt <= 0 or dt > max_dt)
+				{
+					frame_skip = true;
+					reason = skip_reason::dt_jump;
+				}
+			}
+
+			if (not frame_skip and
+			    (pose_jump_exceeded(history.pose[0], input.pose[0]) or
+			     pose_jump_exceeded(history.pose[1], input.pose[1])))
+			{
+				frame_skip = true;
+				reason = skip_reason::pose_jump;
+			}
+		}
+	}
+
+	const XrPosef identity_pose{
+	        .orientation = {0.0f, 0.0f, 0.0f, 1.0f},
+	        .position = {0.0f, 0.0f, 0.0f},
+	};
+	XrPosef effective_mv_delta = identity_pose;
+	XrPosef effective_xr_delta = identity_pose;
+	last_app_delta_status_ = app_delta_status::not_applicable;
+	if (not frame_skip)
+	{
+		if (live_app_delta_mode_ == 0)
+		{
+			last_app_delta_status_ = app_delta_status::off;
+		}
+		else if (not input.app_delta)
+		{
+			last_app_delta_status_ = app_delta_status::none;
+		}
+		else if (input.app_delta->prev_frame_idx != history.frame_index)
+		{
+			last_app_delta_status_ = app_delta_status::mismatch;
+			frame_skip = true;
+			reason = skip_reason::delta_mismatch;
+		}
+		else if (app_delta_jump_exceeded(input.app_delta->pose))
+		{
+			last_app_delta_status_ = app_delta_status::rejected;
+			frame_skip = true;
+			reason = skip_reason::delta_rejected;
+		}
+		else
+		{
+			last_app_delta_status_ = app_delta_status::used;
+			effective_mv_delta = input.app_delta->pose;
+			switch (live_app_delta_mode_)
+			{
+				case 1:
+					effective_xr_delta = effective_mv_delta;
+					break;
+				case 2:
+					effective_xr_delta = identity_pose;
+					break;
+				case 3:
+					effective_xr_delta = invert_pose(effective_mv_delta);
+					break;
+				default:
+					effective_xr_delta = effective_mv_delta;
+					break;
+			}
+		}
+	}
+	last_skip_reason_ = reason;
+
+	// 3. Only prepare/upload real depth & residual flow when NOT skipping synthesis!
+	// When frame_skip == true, we skip memcpy + GPU copy and bind pipeline_const (zero gl_FragDepth).
 	depth_upload_slot * depth_slot = nullptr;
-	if (real_depth)
+	if (not frame_skip and real_depth)
 	{
 		try
 		{
@@ -1184,15 +1596,18 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 			spdlog::error("XR_FB_space_warp: real-depth upload failed, using constant depth from now on: {}", e.what());
 			depth_path_available_ = false;
 			real_depth = nullptr;
+			logical_depth_mode = depth_encoding::constant_meters;
+			frame_skip = true;
+			last_skip_reason_ = skip_reason::depth_fallback;
+			last_app_delta_status_ = app_delta_status::not_applicable;
+			effective_mv_delta = identity_pose;
+			effective_xr_delta = identity_pose;
 		}
 	}
 
-	const depth_encoding depth_mode = real_depth ? input.depth.mode : depth_encoding::constant_meters;
-	const bool depth_fallback = input.depth.mode != depth_encoding::constant_meters and not real_depth;
+	const bool use_real_depth_gpu = (not frame_skip) and (depth_slot != nullptr);
 
 	// Sanitize depth bounds for the OpenXR Standard-Z depth swapchain (0 < out_near_z < out_far_z).
-	// Keep enc_near_z = real_depth->near_z[view] untouched (e.g. 0.001 m for VRChat) so
-	// spacewarp_depth.frag.glsl decodes exact meters before clamping to [out_near_z, out_far_z].
 	std::array<float, view_count> cur_near_z{};
 	std::array<float, view_count> cur_far_z{};
 	const float min_out_near = (depth_format_ == vk::Format::eD16Unorm) ? 0.05f : 0.02f;
@@ -1202,8 +1617,8 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 
 	for (uint32_t v = 0; v < view_count; ++v)
 	{
-		float zn = (depth_mode == depth_encoding::constant_meters) ? default_near : input.depth.near_z[v];
-		float zf = (depth_mode == depth_encoding::constant_meters) ? default_far : input.depth.far_z[v];
+		float zn = (logical_depth_mode == depth_encoding::constant_meters) ? default_near : input.depth.near_z[v];
+		float zf = (logical_depth_mode == depth_encoding::constant_meters) ? default_far : input.depth.far_z[v];
 		if (not std::isfinite(zn) or zn <= 0.0f)
 			zn = default_near;
 		if (not std::isfinite(zf) or zf <= zn)
@@ -1216,71 +1631,9 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		cur_far_z[v] = zf;
 	}
 
-	// Validate poses & FOVs (Trigger #8)
-	const bool poses_valid =
-	        input.eye_frames_match and
-	        is_pose_valid(input.pose[0]) and is_pose_valid(input.pose[1]) and
-	        is_fov_valid(input.fov[0]) and is_fov_valid(input.fov[1]) and
-	        is_pose_valid(input.app_space_delta_pose);
-
-	bool frame_skip = false;
-	bool update_history = false;
-
-	if (not poses_valid)
-	{
-		frame_skip = true;
-		history.valid = false; // Never poison history with invalid data
-	}
-	else if (input.repeated_frame or (history.valid and input.frame_index == history.frame_index))
-	{
-		// Trigger #3: duplicate video frame -> skip synthesis, preserve last unique history
-		frame_skip = true;
-		update_history = false;
-	}
-	else
-	{
-		update_history = true;
-
-		if (not history.valid or                                     // Trigger #1 / #2
-		    input.external_discontinuity or                          // Trigger #5 / #9
-		    input.depth.discontinuity or                             // Trigger #10
-		    depth_fallback or                                        // Real depth requested but unusable
-		    live_force_skip_ or                                      // Trigger #11
-		    depth_mode != history.depth_mode or                      // Depth source switch
-		    input.cropped != history.cropped or                      // Trigger #9
-		    input.use_alpha != history.use_alpha or                  // Trigger #9
-		    std::abs(input.height_offset - history.height_offset) > 1e-4f) // Trigger #6
-		{
-			frame_skip = true;
-		}
-		else
-		{
-			// Trigger #4: server dropped frame / non-monotonic index / display-time jump
-			if (input.frame_index <= history.frame_index or input.frame_index - history.frame_index > 1)
-				frame_skip = true;
-
-			if (not frame_skip and input.predicted_display_period > 0 and history.display_time > 0)
-			{
-				const XrDuration max_dt = input.predicted_display_period * std::max<uint32_t>(1, input.fps_divider) * 5 / 2;
-				const XrDuration dt = input.predicted_display_time - history.display_time;
-				if (dt <= 0 or dt > max_dt)
-					frame_skip = true;
-			}
-
-			// Trigger #7: large pose jump / teleport / tracking discontinuity
-			if (not frame_skip and
-			    (pose_jump_exceeded(history.pose[0], input.pose[0]) or
-			     pose_jump_exceeded(history.pose[1], input.pose[1])))
-			{
-				frame_skip = true;
-			}
-		}
-	}
-
-	// Stage 4b.2 residual motion: only on top of real depth, and only if it describes the motion
-	// from the frame in history (the server computes it against the previous frame it processed)
+	// Stage 4b.2 residual motion: only on top of real depth when not skipping
 	const wivrn::decoded_flow_frame * flow = nullptr;
-	if (not depth_slot or frame_skip or not flow_dummy.image)
+	if (not use_real_depth_gpu or not flow_dummy.image)
 		last_flow_status_ = flow_status::not_applicable;
 	else if (not live_residual_)
 		last_flow_status_ = flow_status::off;
@@ -1310,55 +1663,96 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		}
 	}
 
+	// 4. Build multiview frame UBO (per-eye transforms, precomputed depth decode, controller hands)
 	const glm::vec3 mv_scale = compute_mv_scale(live_mv_flip_);
-	const bool identity_delta = is_identity_pose(input.app_space_delta_pose);
-	const glm::dmat4 delta_mat = identity_delta ? glm::dmat4(1.0) : pose_to_dmat4(input.app_space_delta_pose);
+	const bool identity_delta = is_identity_pose(effective_mv_delta);
+	const glm::dmat4 delta_mat = identity_delta ? glm::dmat4(1.0) : pose_to_dmat4(effective_mv_delta);
 
-	// Resolve all per-eye framebuffers before recording any commands into `cmd`,
-	// so a lazy Framebuffer allocation failure never leaves a partially recorded
-	// render pass referencing swapchain images released on exception rollback.
-	std::array<vk::Framebuffer, view_count> fbs{};
-	for (uint32_t view = 0; view < view_count; ++view)
-		fbs[view] = get_framebuffer(acquired.mv_index(), acquired.depth_index(), view);
+	std::array<glm::dmat4, view_count> cur_proj{};
+	std::array<glm::dmat4, view_count> prev_proj{};
+	std::array<glm::dmat4, view_count> cur_eye_world{};
+	std::array<glm::dmat4, view_count> cur_eye_view{};
+	std::array<glm::dmat4, view_count> prev_eye_view{};
 
-	// Real-depth staging -> image copy + barriers: transfers are not allowed inside a render pass
-	if (depth_slot)
+	if (poses_valid)
 	{
-		record_depth_upload(cmd, *depth_slot, *real_depth);
-		if (not flow_dummy_ready and flow_dummy.image)
+		for (uint32_t v = 0; v < view_count; ++v)
 		{
-			record_flow_upload(cmd, flow_dummy, true);
-			flow_dummy_ready = true;
+			cur_proj[v] = spacewarp_projection_matrix(input.fov[v], double(cur_near_z[v]), double(cur_far_z[v]));
+			cur_eye_world[v] = pose_to_dmat4(input.pose[v]);
+			cur_eye_view[v] = pose_to_view_dmat4(input.pose[v]);
+			if (not frame_skip)
+			{
+				prev_proj[v] = spacewarp_projection_matrix(history.fov[v], double(history.near_z[v]), double(history.far_z[v]));
+				prev_eye_view[v] = pose_to_view_dmat4(history.pose[v]);
+			}
 		}
-		if (flow_slot)
-			record_flow_upload(cmd, *flow_slot, false);
 	}
 
-	const vk::PipelineLayout layout = depth_slot ? *pipeline_layout_depth : *pipeline_layout;
-	const vk::Pipeline pipeline = depth_slot ? *pipeline_depth : *pipeline_const;
-	const vk::DescriptorImageInfo depth_image_info{
-	        .sampler = *depth_rx_sampler,
-	        .imageView = depth_slot ? *depth_slot->view : vk::ImageView{},
-	        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-	};
-	const vk::DescriptorImageInfo flow_image_info{
-	        .sampler = *flow_sampler,
-	        .imageView = flow_slot ? *flow_slot->view : (*flow_dummy.view ? *flow_dummy.view : vk::ImageView{}),
-	        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
-	};
-	// SNORM 1.0 = 127 quantization units
-	const uint32_t residual_scale =
-	        flow ? glm::packHalf2x16(glm::vec2(flow->ndc_step[0], flow->ndc_step[1]) * (127.0f * live_residual_scale_)) : 0u;
-	const uint32_t luma_size = flow ? uint32_t(flow->luma_width) | (uint32_t(flow->luma_height) << 16) : 0u;
+	spacewarp_frame_ubo frame_ubo{};
+	frame_ubo.mv_scale = glm::vec4(mv_scale, 0.0f);
+	if (use_real_depth_gpu)
+	{
+		frame_ubo.tex_params.x = float(real_depth->width);
+		frame_ubo.tex_params.y = float(real_depth->height);
+		if (flow)
+		{
+			frame_ubo.tex_params.z = float(flow->luma_width) / (8.0f * float(flow->width));
+			frame_ubo.tex_params.w = float(flow->luma_height) / (8.0f * float(flow->height));
+			frame_ubo.residual_and_hand_xy.x = flow->ndc_step[0] * (127.0f * live_residual_scale_);
+			frame_ubo.residual_and_hand_xy.y = flow->ndc_step[1] * (127.0f * live_residual_scale_);
+		}
+	}
 
-	std::array<XrCompositionLayerSpaceWarpInfoFB, view_count> infos{};
+	// Controller-pose-driven 3D depth-gated hand motion vectors (only active with real depth & valid hand history)
+	uint32_t active_hand_mask = 0u;
+	uint32_t active_hands_count = 0u;
+	const glm::dvec3 hand_center(0.0, 0.0, -0.01);
+	const glm::dvec3 hand_radii = glm::dvec3(0.13, 0.13, 0.17) * double(live_hand_radius_);
+	frame_ubo.residual_and_hand_xy.z = float(hand_center.x);
+	frame_ubo.residual_and_hand_xy.w = float(hand_center.y);
+	frame_ubo.hand_inv_r2_and_cz = glm::vec4(
+	        float(1.0 / (hand_radii.x * hand_radii.x)),
+	        float(1.0 / (hand_radii.y * hand_radii.y)),
+	        float(1.0 / (hand_radii.z * hand_radii.z)),
+	        float(hand_center.z));
+
+	std::array<glm::dmat4, 2> cur_hand_world{};
+	std::array<glm::dmat4, 2> cur_hand_inv{};
+	std::array<glm::dmat4, 2> prev_hand_world{};
+	if (use_real_depth_gpu and live_hands_ and history.valid)
+	{
+		for (uint32_t h = 0; h < 2; ++h)
+		{
+			if (not input.hands[h] or not history.hands[h])
+				continue;
+			if (not is_pose_valid(*input.hands[h]) or not is_pose_valid(*history.hands[h]))
+				continue;
+			// Per-hand tracking jump guard (never triggers full-frame FRAME_SKIP)
+			if (pose_jump_exceeded(*history.hands[h], *input.hands[h], 0.6, 60.0))
+				continue;
+			cur_hand_world[h] = pose_to_dmat4(*input.hands[h]);
+			cur_hand_inv[h] = pose_to_view_dmat4(*input.hands[h]);
+			prev_hand_world[h] = pose_to_dmat4(*history.hands[h]);
+			active_hand_mask |= (1u << h);
+			++active_hands_count;
+		}
+	}
+	last_active_hands_ = active_hands_count;
+
+	frame_ubo.control = glm::uvec4(
+	        use_real_depth_gpu ? static_cast<uint32_t>(logical_depth_mode) : 0u,
+	        frame_skip ? 1u : 0u,
+	        active_hand_mask,
+	        0u);
 
 	for (uint32_t view = 0; view < view_count; ++view)
 	{
+		auto & eye = frame_ubo.eyes[view];
 		const float zn = cur_near_z[view];
 		const float zf = cur_far_z[view];
 
-		glm::mat4 prev_clip_from_cur_view(1.0f);
+		eye.prev_clip_from_cur_view = glm::mat4(1.0f);
 		if (not frame_skip)
 		{
 			glm::dmat4 prev_view_from_cur_view(1.0);
@@ -1372,98 +1766,305 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 			}
 			else
 			{
-				prev_view_from_cur_view =
-				        pose_to_view_dmat4(history.pose[view]) * delta_mat * pose_to_dmat4(input.pose[view]);
+				prev_view_from_cur_view = prev_eye_view[view] * delta_mat * cur_eye_world[view];
+			}
+			eye.prev_clip_from_cur_view = glm::mat4(prev_proj[view] * prev_view_from_cur_view);
+		}
+
+		eye.cur_tan_lr_tb = poses_valid
+		                            ? glm::vec4(
+		                                      std::tan(input.fov[view].angleLeft),
+		                                      std::tan(input.fov[view].angleRight),
+		                                      std::tan(input.fov[view].angleUp),
+		                                      std::tan(input.fov[view].angleDown))
+		                            : glm::vec4(-1.0f, 1.0f, 1.0f, -1.0f);
+
+		if (use_real_depth_gpu)
+		{
+			const float enc_zn = real_depth->near_z[view] * live_depth_scale_;
+			const float enc_zf = real_depth->far_z[view] * live_depth_scale_;
+			const float inv_span = 1.0f / std::max(zf - zn, 1e-6f);
+			eye.depth_params = glm::vec4(zn, zf, enc_zn, enc_zf);
+			eye.depth_precomp = glm::vec4(
+			        std::log2(std::max(enc_zf / std::max(enc_zn, 1e-6f), 1.0001f)) / 65535.0f,
+			        zf * inv_span,
+			        (zf * zn) * inv_span,
+			        std::max(zn, live_min_depth_m_));
+		}
+		else
+		{
+			const float clamped_const_d = std::clamp(const_depth_m, zn, zf);
+			const float const_ndc_z =
+			        std::clamp((zf * (clamped_const_d - zn)) / (clamped_const_d * (zf - zn)), 0.0f, 1.0f);
+			eye.depth_params = glm::vec4(zn, zf, clamped_const_d, const_ndc_z);
+			eye.depth_precomp = glm::vec4(0.0f);
+		}
+
+		for (uint32_t h = 0; h < 2; ++h)
+		{
+			if ((active_hand_mask & (1u << h)) != 0u)
+			{
+				const glm::dmat4 cur_hand_from_view = cur_hand_inv[h] * cur_eye_world[view];
+				const glm::dmat4 cur_view_from_hand = cur_eye_view[view] * cur_hand_world[h];
+				// AppSpace cancels between E_prev and H_prev: rigid motion is pure controller-in-OpenXR motion
+				const glm::dmat4 prev_view_from_cur_view_h = prev_eye_view[view] * prev_hand_world[h] * cur_hand_from_view;
+				eye.hand_uv_aabb[h] = project_hand_uv_aabb(cur_view_from_hand, cur_proj[view], hand_center, hand_radii);
+				eye.cur_hand_from_cur_view[h] = glm::mat4(cur_hand_from_view);
+				eye.prev_clip_from_cur_view_hand[h] = glm::mat4(prev_proj[view] * prev_view_from_cur_view_h);
+			}
+			else
+			{
+				eye.hand_uv_aabb[h] = glm::vec4(2.0f, 2.0f, -1.0f, -1.0f);
+				eye.cur_hand_from_cur_view[h] = glm::mat4(1.0f);
+				eye.prev_clip_from_cur_view_hand[h] = glm::mat4(1.0f);
+			}
+		}
+	}
+
+	// 5. Build 3D overlay UBO (stationarity-preserving head-only / tracked-overlay MV, no app_delta!)
+	uint32_t overlay_count = 0;
+	spacewarp_overlay_ubo overlay_ubo{};
+	overlay_ubo.mv_scale = glm::vec4(mv_scale, 0.0f);
+
+	if (not frame_skip and live_overlay_mask_ and not input.overlays.empty() and poses_valid)
+	{
+		using overlay_t = wivrn::to_headset::spacewarp_data_shard::overlay_t;
+		const glm::dmat4 head_cur = pose_to_dmat4(midpoint_pose(input.pose[0], input.pose[1]));
+		const glm::dmat4 head_prev = pose_to_dmat4(midpoint_pose(history.pose[0], history.pose[1]));
+
+		std::array<bool, wivrn::to_headset::spacewarp_data_shard::max_overlays> prev_used{};
+		const size_t n_in = std::min(input.overlays.size(), wivrn::to_headset::spacewarp_data_shard::max_overlays);
+
+		for (size_t oi = 0; oi < n_in; ++oi)
+		{
+			const auto & ov = input.overlays[oi];
+			if (not is_pose_valid(ov.pose))
+				continue;
+
+			uint32_t eye_mask = 0u;
+			if (ov.flags & overlay_t::flag_eye_left)
+				eye_mask |= 1u;
+			if (ov.flags & overlay_t::flag_eye_right)
+				eye_mask |= 2u;
+			if (eye_mask == 0u)
+				continue;
+
+			glm::vec4 geom_params(0.0f);
+			if (ov.kind == overlay_t::kind_t::quad)
+			{
+				if (ov.params[0] <= 0.0f or ov.params[1] <= 0.0f)
+					continue;
+				geom_params = glm::vec4(ov.params[0], ov.params[1], 0.0f, 0.0f);
+			}
+			else
+			{
+				if (ov.params[0] <= 0.0f or ov.params[1] <= 0.0f or ov.params[2] <= 0.0f)
+					continue;
+				const float half_h = 0.5f * ov.params[0] * ov.params[1] / ov.params[2];
+				geom_params = glm::vec4(ov.params[0], ov.params[1], half_h, 0.0f);
 			}
 
-			const glm::dmat4 prev_proj = spacewarp_projection_matrix(
-			        history.fov[view],
-			        static_cast<double>(history.near_z[view]),
-			        static_cast<double>(history.far_z[view]));
-			prev_clip_from_cur_view = glm::mat4(prev_proj * prev_view_from_cur_view);
+			// Match against previous frame's overlays to also handle smoothly dragged overlays;
+			// stationary overlays match with zero delta, newly spawned overlays default to stationary (O_prev = O_cur).
+			XrPosef prev_pose = ov.pose;
+			double best_dist = 0.5;
+			int best_prev = -1;
+			const size_t n_prev = std::min(history.overlays.size(), prev_used.size());
+			for (size_t pi = 0; pi < n_prev; ++pi)
+			{
+				if (prev_used[pi])
+					continue;
+				const auto & pov = history.overlays[pi];
+				if (pov.kind != ov.kind or pov.flags != ov.flags)
+					continue;
+				const float p0_diff = std::abs(pov.params[0] - ov.params[0]);
+				const float p1_diff = std::abs(pov.params[1] - ov.params[1]);
+				if (p0_diff > 0.05f * std::max(ov.params[0], 1e-3f) or
+				    p1_diff > 0.05f * std::max(ov.params[1], 1e-3f))
+					continue;
+				if (pose_jump_exceeded(pov.pose, ov.pose, 0.5, 45.0))
+					continue;
+				const double dist = glm::length(to_dvec3(ov.pose.position) - to_dvec3(pov.pose.position));
+				if (dist < best_dist)
+				{
+					best_dist = dist;
+					best_prev = int(pi);
+				}
+			}
+			if (best_prev >= 0)
+			{
+				prev_used[size_t(best_prev)] = true;
+				prev_pose = history.overlays[size_t(best_prev)].pose;
+			}
+
+			const glm::dmat4 cur_model = pose_to_dmat4(ov.pose);
+			const glm::dmat4 prev_model = pose_to_dmat4(prev_pose);
+			const bool view_space = (ov.flags & overlay_t::flag_view_space) != 0;
+
+			auto & dst = overlay_ubo.entries[overlay_count++];
+			for (uint32_t v = 0; v < view_count; ++v)
+			{
+				const glm::dmat4 cur_v_from_l = view_space ? (cur_eye_view[v] * head_cur * cur_model) : (cur_eye_view[v] * cur_model);
+				const glm::dmat4 prev_v_from_l = view_space ? (prev_eye_view[v] * head_prev * prev_model) : (prev_eye_view[v] * prev_model);
+				dst.cur_clip_from_local[v] = glm::mat4(cur_proj[v] * cur_v_from_l);
+				dst.prev_clip_from_local[v] = glm::mat4(prev_proj[v] * prev_v_from_l);
+			}
+			dst.geom_params = geom_params;
+			dst.meta = glm::uvec4(
+			        ov.kind == overlay_t::kind_t::quad ? 0u : 1u,
+			        eye_mask,
+			        kCylinderSegments,
+			        0u);
 		}
+	}
+	last_overlay_count_ = overlay_count;
 
-		// Compute clamped const_ndc_z for Stage 1 fixed-function depth write;
-		// Stage 2 (depth_mode != constant_meters) sets pc.mv_scale.w = 0.0f so spacewarp.vert
-		// never depth-clips the fullscreen triangle before spacewarp_depth.frag writes gl_FragDepth.
-		const float clamped_const_d = std::clamp(const_depth_m, zn, zf);
-		const float const_ndc_z =
-		        (depth_mode == depth_encoding::constant_meters)
-		                ? std::clamp((zf * (clamped_const_d - zn)) / (clamped_const_d * (zf - zn)), 0.0f, 1.0f)
-		                : 0.0f;
+	// Upload frame UBO (+ overlay UBO if needed) into double-buffered host-visible buffer
+	auto & ubo_buf = ubo_slots[ubo_slot_next];
+	ubo_slot_next = (ubo_slot_next + 1) % ubo_slots.size();
+	auto * ubo_ptr = static_cast<uint8_t *>(ubo_buf.map());
+	std::memcpy(ubo_ptr, &frame_ubo, sizeof(frame_ubo));
+	vk::DeviceSize flush_bytes = sizeof(frame_ubo);
+	if (overlay_count > 0)
+	{
+		const size_t ov_bytes = offsetof(spacewarp_overlay_ubo, entries) + overlay_count * sizeof(spacewarp_overlay_entry_ubo);
+		std::memcpy(ubo_ptr + overlay_ubo_offset_, &overlay_ubo, ov_bytes);
+		flush_bytes = overlay_ubo_offset_ + ov_bytes;
+	}
+	vmaFlushAllocation(vk_allocator::instance(), ubo_buf, 0, flush_bytes);
 
-		const glm::vec4 cur_tan_lr_tb = poses_valid
-		                                        ? glm::vec4(
-		                                                  std::tan(input.fov[view].angleLeft),
-		                                                  std::tan(input.fov[view].angleRight),
-		                                                  std::tan(input.fov[view].angleUp),
-		                                                  std::tan(input.fov[view].angleDown))
-		                                        : glm::vec4(-1.0f, 1.0f, 1.0f, -1.0f);
+	// Resolve multiview framebuffer before recording any commands into `cmd`
+	const vk::Framebuffer fb = get_framebuffer(acquired.mv_index(), acquired.depth_index());
 
-		// Constant depth: (near, far, const_d, log2(far / near))
-		// Real depth:     (out_near, out_far, enc_near, enc_far), see spacewarp_depth.frag.glsl
-		const glm::vec4 depth_params =
-		        depth_slot
-		                // Scaling both encoding planes scales every decoded depth linearly
-		                ? glm::vec4(zn, zf, real_depth->near_z[view] * live_depth_scale_, real_depth->far_z[view] * live_depth_scale_)
-		                : glm::vec4(zn, zf, clamped_const_d, std::log2(zf / zn));
-
-		const spacewarp_push_constants pc{
-		        .prev_clip_from_cur_view = prev_clip_from_cur_view,
-		        .cur_tan_lr_tb = cur_tan_lr_tb,
-		        .depth_params = depth_params,
-		        .mv_scale = glm::vec4(mv_scale, const_ndc_z),
-		        .packed = view | (static_cast<uint32_t>(depth_mode) << 8) | ((frame_skip ? 1u : 0u) << 16),
-		        .min_depth_bits = std::bit_cast<uint32_t>(live_min_depth_m_),
-		        .residual_scale = residual_scale,
-		        .luma_size = luma_size,
-		};
-
-		vk::RenderPassBeginInfo rp_begin{
-		        .renderPass = *renderpass,
-		        .framebuffer = fbs[view],
-		        .renderArea = {
-		                .offset = {0, 0},
-		                .extent = {
-		                        .width = static_cast<uint32_t>(mv_extent.width),
-		                        .height = static_cast<uint32_t>(mv_extent.height),
-		                },
-		        },
-		};
-
-		cmd.beginRenderPass(rp_begin, vk::SubpassContents::eInline);
-		cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
-		if (depth_slot)
+	// Real-depth staging -> image copy + barriers (only when not skipping)
+	if (use_real_depth_gpu)
+	{
+		record_depth_upload(cmd, *depth_slot, *real_depth);
+		if (not flow_dummy_ready and flow_dummy.image)
 		{
-			cmd.pushDescriptorSetKHR(
-			        vk::PipelineBindPoint::eGraphics,
-			        layout,
-			        0,
-			        std::array{
-			                vk::WriteDescriptorSet{
-			                        .dstBinding = 0,
-			                        .dstArrayElement = 0,
-			                        .descriptorCount = 1,
-			                        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-			                        .pImageInfo = &depth_image_info,
-			                },
-			                vk::WriteDescriptorSet{
-			                        .dstBinding = 1,
-			                        .dstArrayElement = 0,
-			                        .descriptorCount = 1,
-			                        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-			                        .pImageInfo = &flow_image_info,
-			                },
-			        });
+			record_flow_upload(cmd, flow_dummy, true);
+			flow_dummy_ready = true;
 		}
-		cmd.pushConstants<spacewarp_push_constants>(
-		        layout,
-		        vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
-		        0,
-		        pc);
-		cmd.draw(3, 1, 0, 0);
-		cmd.endRenderPass();
+		if (flow_slot)
+			record_flow_upload(cmd, *flow_slot, false);
+	}
 
+	const vk::DescriptorBufferInfo frame_ubo_info{
+	        .buffer = ubo_buf,
+	        .offset = 0,
+	        .range = sizeof(spacewarp_frame_ubo),
+	};
+
+	const vk::RenderPassBeginInfo rp_begin{
+	        .renderPass = *renderpass,
+	        .framebuffer = fb,
+	        .renderArea = {
+	                .offset = {0, 0},
+	                .extent = {
+	                        .width = static_cast<uint32_t>(mv_extent.width),
+	                        .height = static_cast<uint32_t>(mv_extent.height),
+	                },
+	        },
+	};
+
+	// Single multiview RenderPass covering BOTH eyes (1 beginRenderPass / endRenderPass!)
+	cmd.beginRenderPass(rp_begin, vk::SubpassContents::eInline);
+
+	if (use_real_depth_gpu)
+	{
+		const vk::DescriptorImageInfo depth_image_info{
+		        .sampler = *depth_rx_sampler,
+		        .imageView = *depth_slot->view,
+		        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+		};
+		const vk::DescriptorImageInfo flow_image_info{
+		        .sampler = *flow_sampler,
+		        .imageView = flow_slot ? *flow_slot->view : *flow_dummy.view,
+		        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+		};
+		cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline_depth);
+		cmd.pushDescriptorSetKHR(
+		        vk::PipelineBindPoint::eGraphics,
+		        *pipeline_layout_depth,
+		        0,
+		        std::array{
+		                vk::WriteDescriptorSet{
+		                        .dstBinding = 0,
+		                        .dstArrayElement = 0,
+		                        .descriptorCount = 1,
+		                        .descriptorType = vk::DescriptorType::eUniformBuffer,
+		                        .pBufferInfo = &frame_ubo_info,
+		                },
+		                vk::WriteDescriptorSet{
+		                        .dstBinding = 1,
+		                        .dstArrayElement = 0,
+		                        .descriptorCount = 1,
+		                        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+		                        .pImageInfo = &depth_image_info,
+		                },
+		                vk::WriteDescriptorSet{
+		                        .dstBinding = 2,
+		                        .dstArrayElement = 0,
+		                        .descriptorCount = 1,
+		                        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+		                        .pImageInfo = &flow_image_info,
+		                },
+		        });
+	}
+	else
+	{
+		cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline_const);
+		cmd.pushDescriptorSetKHR(
+		        vk::PipelineBindPoint::eGraphics,
+		        *pipeline_layout,
+		        0,
+		        vk::WriteDescriptorSet{
+		                .dstBinding = 0,
+		                .dstArrayElement = 0,
+		                .descriptorCount = 1,
+		                .descriptorType = vk::DescriptorType::eUniformBuffer,
+		                .pBufferInfo = &frame_ubo_info,
+		        });
+	}
+	cmd.draw(3, 1, 0, 0);
+
+	// 3D OpenXR overlays (quad/cylinder) drawn in submission order over the projection layer
+	if (overlay_count > 0)
+	{
+		const vk::DescriptorBufferInfo ov_ubo_info{
+		        .buffer = ubo_buf,
+		        .offset = overlay_ubo_offset_,
+		        .range = sizeof(spacewarp_overlay_ubo),
+		};
+		cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline_overlay);
+		cmd.pushDescriptorSetKHR(
+		        vk::PipelineBindPoint::eGraphics,
+		        *pipeline_layout_overlay,
+		        0,
+		        vk::WriteDescriptorSet{
+		                .dstBinding = 0,
+		                .dstArrayElement = 0,
+		                .descriptorCount = 1,
+		                .descriptorType = vk::DescriptorType::eUniformBuffer,
+		                .pBufferInfo = &ov_ubo_info,
+		        });
+		for (uint32_t oi = 0; oi < overlay_count; ++oi)
+		{
+			cmd.pushConstants<uint32_t>(
+			        *pipeline_layout_overlay,
+			        vk::ShaderStageFlagBits::eVertex,
+			        0,
+			        oi);
+			const uint32_t vert_count = (overlay_ubo.entries[oi].meta.x == 0u) ? 6u : (kCylinderSegments * 6u);
+			cmd.draw(vert_count, 1, 0, 0);
+		}
+	}
+
+	cmd.endRenderPass();
+
+	std::array<XrCompositionLayerSpaceWarpInfoFB, view_count> infos{};
+	for (uint32_t view = 0; view < view_count; ++view)
+	{
 		infos[view] = XrCompositionLayerSpaceWarpInfoFB{
 		        .type = XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB,
 		        .next = nullptr,
@@ -1476,7 +2077,7 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		                },
 		                .imageArrayIndex = view,
 		        },
-		        .appSpaceDeltaPose = input.app_space_delta_pose,
+		        .appSpaceDeltaPose = effective_xr_delta,
 		        .depthSubImage = {
 		                .swapchain = depth_swapchain,
 		                .imageRect = {
@@ -1487,8 +2088,8 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		        },
 		        .minDepth = input.depth.min_depth,
 		        .maxDepth = input.depth.max_depth,
-		        .nearZ = zn,
-		        .farZ = zf,
+		        .nearZ = cur_near_z[view],
+		        .farZ = cur_far_z[view],
 		};
 	}
 
@@ -1500,11 +2101,13 @@ std::array<XrCompositionLayerSpaceWarpInfoFB, stream_spacewarp::view_count> stre
 		history.height_offset = input.height_offset;
 		history.cropped = input.cropped;
 		history.use_alpha = input.use_alpha;
-		history.depth_mode = depth_mode;
+		history.depth_mode = logical_depth_mode;
 		history.pose = input.pose;
 		history.fov = input.fov;
 		history.near_z = cur_near_z;
 		history.far_z = cur_far_z;
+		history.hands = input.hands;
+		history.overlays.assign(input.overlays.begin(), input.overlays.end());
 	}
 
 	return infos;

@@ -972,6 +972,34 @@ xrt_result_t wivrn_controller::get_tracked_pose(xrt_input_name name, int64_t at_
 	return XRT_SUCCESS;
 }
 
+std::optional<XrPosef> wivrn_controller::peek_grip_pose(int64_t at_timestamp_ns)
+{
+	const XrTime now = os_monotonic_get_ns();
+	const XrTime target_ns = std::min<XrTime>(at_timestamp_ns, now + max_extrapolation_ns);
+	constexpr XrDuration max_sample_age_ns = 500'000'000LL; // 500 ms
+
+	auto try_list = [&](pose_list & list) -> std::optional<XrPosef> {
+		auto [produced_ns, rel, dev] = list.get_pose_at(target_ns);
+		(void)dev;
+		constexpr int required = XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_VALID_BIT;
+		if ((rel.relation_flags & required) != required)
+			return std::nullopt;
+		if (produced_ns <= 0 or std::abs(now - produced_ns) > max_sample_age_ns)
+			return std::nullopt;
+		const XrPosef p = xrt_cast(rel.pose);
+		const float q2 = p.orientation.x * p.orientation.x + p.orientation.y * p.orientation.y +
+		                 p.orientation.z * p.orientation.z + p.orientation.w * p.orientation.w;
+		if (not std::isfinite(p.position.x) or not std::isfinite(p.position.y) or not std::isfinite(p.position.z) or
+		    not std::isfinite(q2) or q2 < 0.25f or q2 > 4.0f)
+			return std::nullopt;
+		return p;
+	};
+
+	if (auto p = try_list(grip))
+		return p;
+	return try_list(palm);
+}
+
 xrt_result_t wivrn_controller::get_hand_tracking(xrt_input_name name, int64_t desired_timestamp_ns, xrt_hand_joint_set * out_value, int64_t * out_timestamp_ns)
 {
 	switch (name)

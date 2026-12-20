@@ -518,6 +518,9 @@ std::optional<uint64_t> depth_capture::submit_native_depth(const native_depth_in
 			slot.flags |= spacewarp_flag_infinite_far;
 		if (input.discontinuity)
 			slot.flags |= spacewarp_flag_discontinuity;
+		slot.app_delta.reset();
+		slot.hands = input.hands;
+		slot.overlays = input.overlays;
 		slot.mode = slot_mode::gpu_readback;
 
 		vk::CommandBufferSubmitInfo cmd_info{.commandBuffer = *slot.cmd};
@@ -564,7 +567,10 @@ bool depth_capture::submit_cpu_depth(
         spacewarp_depth_format format,
         uint8_t precision_bits,
         uint8_t flags,
-        std::span<const uint16_t> planar_stereo)
+        std::span<const uint16_t> planar_stereo,
+        std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta,
+        const std::array<std::optional<XrPosef>, 2> & hands,
+        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays)
 {
 	if (width < spacewarp_min_depth_dim or width > spacewarp_max_depth_dim or
 	    height < spacewarp_min_depth_dim or height > spacewarp_max_depth_dim or
@@ -596,6 +602,9 @@ bool depth_capture::submit_cpu_depth(
 	slot.format = format;
 	slot.precision_bits = precision_bits;
 	slot.flags = flags;
+	slot.app_delta = app_delta;
+	slot.hands = hands;
+	slot.overlays.assign(overlays.begin(), overlays.end());
 	slot.mode = slot_mode::cpu_pixels;
 	slot.cpu_pixels.assign(planar_stereo.begin(), planar_stereo.end());
 
@@ -619,6 +628,9 @@ void depth_capture::submit_discontinuity(uint64_t frame_idx, uint8_t extra_flags
 	slot.format = depth_format_;
 	slot.precision_bits = precision_bits_;
 	slot.flags = static_cast<uint8_t>(spacewarp_flag_discontinuity | extra_flags);
+	slot.app_delta.reset();
+	slot.hands = {};
+	slot.overlays.clear();
 	slot.mode = slot_mode::discontinuity_only;
 
 	enqueue_slot(idx);
@@ -745,6 +757,9 @@ void depth_capture::sender_loop(std::stop_token stop)
 		        .compression = compression_,
 		        .precision_bits = slot.precision_bits,
 		        .flags = slot.flags,
+		        .app_delta = slot.app_delta,
+		        .hands = slot.hands,
+		        .overlays = slot.overlays,
 		        .compressed_payload = compressed,
 		        .codes = pixels,
 		};

@@ -25,6 +25,8 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 #include <vulkan/vulkan_raii.hpp>
 #include <openxr/openxr.h>
@@ -44,8 +46,8 @@ public:
 	enum class depth_encoding : uint32_t
 	{
 		constant_meters = 0,    // Stage 1: constant depth plane (depth_input.const_depth_m)
-		d16_log_depth = 1,      // Stage 2: R16_UNORM 2-layer log-quantized depth
-		d16_unorm_standard = 2, // Stage 2: R16_UNORM 2-layer standard-Z [0, 1] depth
+		d16_log_depth = 1,      // Stage 2: R16_UINT 2-layer log-quantized depth
+		d16_unorm_standard = 2, // Stage 2: R16_UINT 2-layer standard-Z [0, 1] depth
 	};
 
 	struct depth_input
@@ -78,15 +80,60 @@ public:
 
 		std::array<XrPosef, view_count> pose{};
 		std::array<XrFovf, view_count> fov{};
-		XrPosef app_space_delta_pose{
-		        .orientation = {0.0f, 0.0f, 0.0f, 1.0f},
-		        .position = {0.0f, 0.0f, 0.0f},
-		};
+		std::optional<wivrn::to_headset::spacewarp_data_shard::app_delta_t> app_delta;
+		std::array<std::optional<XrPosef>, 2> hands{};
+		std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t> overlays{};
 		depth_input depth{};
 
 		// Stage 4b.2 residual motion of this frame (may be nullptr). Only read during record().
 		const wivrn::decoded_flow_frame * flow = nullptr;
 	};
+
+	// Why synthesis was skipped on the most recent record() call
+	enum class skip_reason : uint8_t
+	{
+		none = 0,
+		invalid_poses,
+		repeated,
+		first_frame,
+		ext_disc,
+		depth_disc,
+		depth_fallback,
+		force_skip,
+		config_change,
+		idx_gap,
+		dt_jump,
+		pose_jump,
+		delta_mismatch,
+		delta_rejected,
+	};
+	skip_reason last_skip_reason() const
+	{
+		return last_skip_reason_;
+	}
+	uint32_t last_overlay_count() const
+	{
+		return last_overlay_count_;
+	}
+	uint32_t last_active_hands() const
+	{
+		return last_active_hands_;
+	}
+
+	// What record() did with frame_input::app_delta
+	enum class app_delta_status
+	{
+		not_applicable, // synthesis skipped this frame
+		used,
+		none,     // no app_delta supplied for this frame
+		mismatch, // app_delta is relative to another previous frame
+		rejected, // app_delta exceeded jump threshold
+		off,      // debug.wivrn.spacewarp_app_delta_mode = 0
+	};
+	app_delta_status last_app_delta_status() const
+	{
+		return last_app_delta_status_;
+	}
 
 	// What record() did with frame_input::flow
 	enum class flow_status
@@ -144,6 +191,7 @@ public:
 	bool live_enabled() const { return live_enabled_; }
 	bool force_const_depth() const { return live_force_const_depth_; }
 	bool real_depth_available() const { return depth_path_available_; }
+	bool gpu_boost_enabled() const { return live_gpu_boost_; }
 
 	// Per-frame Stage 2 depth source selection (02-stage2-server-protocol-design.md §6.2):
 	// - debug.wivrn.spacewarp_force_const_depth=1 or no real-depth pipeline: Stage 1 constant depth
@@ -161,7 +209,7 @@ public:
 	// Only call inside render_frame == true when submitting SpaceWarp.
 	acquired_frame acquire();
 
-	// Record the real-depth upload (if any) and the single-pass per-eye MV + Depth render passes,
+	// Record the real-depth upload (if any) and the single multiview MV + Depth (+ Overlay) render pass,
 	// and return OpenXR view info array. Must be called outside of any render pass.
 	std::array<XrCompositionLayerSpaceWarpInfoFB, view_count> record(
 	        vk::raii::CommandBuffer & cmd,
@@ -182,6 +230,8 @@ private:
 		std::array<XrFovf, view_count> fov{};
 		std::array<float, view_count> near_z{0.05f, 0.05f};
 		std::array<float, view_count> far_z{1000.0f, 1000.0f};
+		std::array<std::optional<XrPosef>, 2> hands{};
+		std::vector<wivrn::to_headset::spacewarp_data_shard::overlay_t> overlays;
 	};
 
 	vk::raii::Device & device;
@@ -199,11 +249,11 @@ private:
 		vk::raii::ImageView view = nullptr;
 		uint16_t width = 0;
 		uint16_t height = 0;
-		bool shader_readable = false;    // layout is eShaderReadOnlyOptimal
-		uint64_t frame_idx = 0;          // content, valid if has_content
+		bool shader_readable = false;     // layout is eShaderReadOnlyOptimal
+		uint64_t frame_idx = 0;           // content, valid if has_content
 		const void * frame_ptr = nullptr; // identity of the uploaded decoded frame
 		bool has_content = false;
-		bool pending_copy = false;       // staging holds data not yet copied to the image
+		bool pending_copy = false;        // staging holds data not yet copied to the image
 	};
 	static constexpr size_t depth_upload_slot_count = 2;
 
@@ -219,15 +269,21 @@ private:
 	};
 	static constexpr size_t flow_upload_slot_count = 2;
 
-	// Destruction order (reverse): framebuffers -> image_views -> depth uploads -> pipelines -> layouts -> renderpass -> swapchains
+	static constexpr size_t ubo_slot_count = 2;
+
+	// Destruction order (reverse): framebuffers -> image_views -> buffers/uploads -> pipelines -> layouts -> renderpass -> swapchains
 	xr::swapchain mv_swapchain;
 	xr::swapchain depth_swapchain;
 	vk::raii::RenderPass renderpass = nullptr;
+	vk::raii::DescriptorSetLayout const_ds_layout = nullptr;
 	vk::raii::PipelineLayout pipeline_layout = nullptr;
 	vk::raii::Pipeline pipeline_const = nullptr;
 	vk::raii::DescriptorSetLayout depth_ds_layout = nullptr;
 	vk::raii::PipelineLayout pipeline_layout_depth = nullptr;
 	vk::raii::Pipeline pipeline_depth = nullptr;
+	vk::raii::DescriptorSetLayout overlay_ds_layout = nullptr;
+	vk::raii::PipelineLayout pipeline_layout_overlay = nullptr;
+	vk::raii::Pipeline pipeline_overlay = nullptr;
 	vk::raii::Sampler depth_rx_sampler = nullptr;
 	std::array<depth_upload_slot, depth_upload_slot_count> depth_slots;
 	size_t depth_slot_next = 0;
@@ -237,7 +293,16 @@ private:
 	// 1x1 zero residual bound when there is none (the descriptor must be valid)
 	flow_upload_slot flow_dummy;
 	bool flow_dummy_ready = false;
+	// Double-buffered host-visible UBO (frame UBO at offset 0, overlay UBO at overlay_ubo_offset_)
+	std::array<buffer_allocation, ubo_slot_count> ubo_slots;
+	size_t ubo_slot_next = 0;
+	vk::DeviceSize overlay_ubo_offset_ = 0;
+
 	flow_status last_flow_status_ = flow_status::not_applicable;
+	app_delta_status last_app_delta_status_ = app_delta_status::not_applicable;
+	skip_reason last_skip_reason_ = skip_reason::none;
+	uint32_t last_overlay_count_ = 0;
+	uint32_t last_active_hands_ = 0;
 	bool depth_path_available_ = false;
 	std::vector<vk::raii::ImageView> mv_image_views;
 	std::vector<vk::raii::ImageView> depth_image_views;
@@ -262,9 +327,19 @@ private:
 	bool live_residual_ = true;
 	// debug.wivrn.spacewarp_residual_scale: multiplies the residual (diagnostics)
 	float live_residual_scale_ = 1.0f;
+	// debug.wivrn.spacewarp_app_delta_mode: 0=off, 1=full, 2=mv_only, 3=inverted_xr
+	uint32_t live_app_delta_mode_ = 1;
+	// debug.wivrn.spacewarp_gpu_boost: request GPU BOOST perf level while AppSW is active (default on)
+	bool live_gpu_boost_ = true;
+	// debug.wivrn.spacewarp_overlay_mask: rasterize 3D quad/cylinder overlays in SpaceWarp pass (default on)
+	bool live_overlay_mask_ = true;
+	// debug.wivrn.spacewarp_hands: enable controller-pose-driven 3D hand MV blending (default on)
+	bool live_hands_ = true;
+	// debug.wivrn.spacewarp_hand_radius: multiplier for hand ellipsoid radii (default 1.0)
+	float live_hand_radius_ = 1.0f;
 	uint32_t prop_poll_counter_ = 0;
 
-	vk::Framebuffer get_framebuffer(int mv_idx, int depth_idx, uint32_t view);
+	vk::Framebuffer get_framebuffer(int mv_idx, int depth_idx);
 	// Selects and (re)allocates an upload slot for frame, CPU side only (may throw, records nothing)
 	depth_upload_slot & prepare_depth_slot(const wivrn::decoded_depth_frame & frame);
 	// Records the staging -> image copy and layout transitions (outside any render pass)

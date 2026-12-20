@@ -347,6 +347,55 @@ external_depth_receiver::acquire_status external_depth_receiver::copy_slot(
 	out.depth_format = static_cast<spacewarp_depth_format>(hdr.depth_format);
 	out.precision_bits = hdr.precision_bits;
 	out.discontinuity_only = is_discontinuity_only;
+	out.has_camera_pose = false;
+	out.view_matrix = {};
+	out.pose_flags = 0;
+	out.ipd_world = 0.0f;
+	out.has_detected_clip_z = false;
+	out.detected_near_z = {};
+	out.detected_far_z = {};
+	if (not is_discontinuity_only and (hdr.flags & ext_depth_ipc::slot_flag_camera_pose))
+	{
+		bool pose_finite = std::isfinite(hdr.ipd_world) and hdr.ipd_world > 0.0f;
+		for (size_t e = 0; e < 2 and pose_finite; ++e)
+			for (size_t k = 0; k < 12; ++k)
+				if (not std::isfinite(hdr.view_matrix[e][k]))
+				{
+					pose_finite = false;
+					break;
+				}
+		if (pose_finite)
+		{
+			for (size_t e = 0; e < 2; ++e)
+				for (size_t k = 0; k < 12; ++k)
+					out.view_matrix[e][k] = hdr.view_matrix[e][k];
+			out.pose_flags = hdr.pose_flags;
+			out.ipd_world = hdr.ipd_world;
+			out.has_camera_pose = true;
+		}
+	}
+	if (not is_discontinuity_only and (hdr.flags & ext_depth_ipc::slot_flag_detected_clip_z))
+	{
+		const bool infinite_far = (hdr.flags & ext_depth_ipc::slot_flag_infinite_far) != 0;
+		bool clip_valid = true;
+		for (size_t v = 0; v < 2; ++v)
+		{
+			const bool far_ok = (infinite_far and hdr.detected_far_z[v] == 0.0f) or
+			                    (hdr.detected_far_z[v] > hdr.detected_near_z[v]);
+			if (not std::isfinite(hdr.detected_near_z[v]) or not std::isfinite(hdr.detected_far_z[v]) or
+			    hdr.detected_near_z[v] <= 0.0f or not far_ok)
+			{
+				clip_valid = false;
+				break;
+			}
+		}
+		if (clip_valid)
+		{
+			out.detected_near_z = {hdr.detected_near_z[0], hdr.detected_near_z[1]};
+			out.detected_far_z = {hdr.detected_far_z[0], hdr.detected_far_z[1]};
+			out.has_detected_clip_z = true;
+		}
+	}
 	out.flags = spacewarp_flag_external_src;
 	if ((hdr.flags & ext_depth_ipc::slot_flag_discontinuity) != 0 or force_discontinuity_next)
 	{
@@ -428,6 +477,31 @@ external_depth_receiver::acquire_status external_depth_receiver::match_app_frame
 		return acquire_status::stale_or_torn;
 	}
 	return check_timeout(now_ns);
+}
+
+uint64_t external_depth_receiver::notify_generation() noexcept
+{
+	std::lock_guard lk(udp_cv_mutex);
+	return udp_notify_gen;
+}
+
+void external_depth_receiver::wait_for_notify(uint64_t seen_gen, std::chrono::microseconds max_wait) noexcept
+{
+	if (max_wait <= std::chrono::microseconds::zero())
+		return;
+	std::unique_lock lk(udp_cv_mutex);
+	udp_cv.wait_for(lk, max_wait, [&]() {
+		return udp_notify_gen != seen_gen or udp_stopping;
+	});
+}
+
+void external_depth_receiver::cancel_waits() noexcept
+{
+	{
+		std::lock_guard lk(udp_cv_mutex);
+		udp_stopping = true;
+	}
+	udp_cv.notify_all();
 }
 
 external_depth_receiver::acquire_status external_depth_receiver::try_acquire_frame(

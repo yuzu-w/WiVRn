@@ -273,6 +273,81 @@ vk::Extent3D render_extent(const wivrn::from_headset::headset_info_packet & info
 	};
 }
 
+std::vector<wivrn::to_headset::spacewarp_data_shard::overlay_t> extract_spacewarp_overlays(const comp_layer_accum & layer_accum)
+{
+	using overlay_t = wivrn::to_headset::spacewarp_data_shard::overlay_t;
+	std::vector<overlay_t> out;
+
+	// Only extract overlays composited on top of the last opaque projection layer
+	int last_opaque_proj = -1;
+	for (uint32_t k = 0; k < layer_accum.layer_count; ++k)
+	{
+		const auto & d = layer_accum.layers[k].data;
+		if ((d.type == XRT_LAYER_PROJECTION or d.type == XRT_LAYER_PROJECTION_DEPTH) and
+		    (d.flags & XRT_LAYER_COMPOSITION_BLEND_TEXTURE_SOURCE_ALPHA_BIT) == 0)
+			last_opaque_proj = static_cast<int>(k);
+	}
+
+	auto is_pose_ok = [](const xrt_pose & p) {
+		const float q2 = p.orientation.x * p.orientation.x + p.orientation.y * p.orientation.y +
+		                 p.orientation.z * p.orientation.z + p.orientation.w * p.orientation.w;
+		return std::isfinite(p.position.x) and std::isfinite(p.position.y) and std::isfinite(p.position.z) and
+		       std::isfinite(q2) and q2 >= 0.25f and q2 <= 4.0f;
+	};
+
+	for (uint32_t k = static_cast<uint32_t>(last_opaque_proj + 1); k < layer_accum.layer_count; ++k)
+	{
+		if (out.size() >= wivrn::to_headset::spacewarp_data_shard::max_overlays)
+			break;
+		const auto & d = layer_accum.layers[k].data;
+		if (d.type != XRT_LAYER_QUAD and d.type != XRT_LAYER_CYLINDER)
+			continue;
+
+		const uint32_t vis = d.type == XRT_LAYER_QUAD ? uint32_t(d.quad.visibility) : uint32_t(d.cylinder.visibility);
+		uint8_t flags = 0;
+		if (d.flags & XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT)
+			flags |= overlay_t::flag_view_space;
+		if (vis & XRT_LAYER_EYE_VISIBILITY_LEFT_BIT)
+			flags |= overlay_t::flag_eye_left;
+		if (vis & XRT_LAYER_EYE_VISIBILITY_RIGHT_BIT)
+			flags |= overlay_t::flag_eye_right;
+		if ((flags & (overlay_t::flag_eye_left | overlay_t::flag_eye_right)) == 0)
+			continue;
+
+		if (d.type == XRT_LAYER_QUAD)
+		{
+			if (not is_pose_ok(d.quad.pose))
+				continue;
+			if (not std::isfinite(d.quad.size.x) or not std::isfinite(d.quad.size.y) or
+			    d.quad.size.x <= 0.0f or d.quad.size.y <= 0.0f)
+				continue;
+			out.push_back(overlay_t{
+			        .kind = overlay_t::kind_t::quad,
+			        .flags = flags,
+			        .pose = xrt_cast(d.quad.pose),
+			        .params = {d.quad.size.x, d.quad.size.y, 0.0f},
+			});
+		}
+		else
+		{
+			if (not is_pose_ok(d.cylinder.pose))
+				continue;
+			if (not std::isfinite(d.cylinder.radius) or d.cylinder.radius <= 0.0f or
+			    not std::isfinite(d.cylinder.central_angle) or d.cylinder.central_angle <= 0.0f or
+			    d.cylinder.central_angle > 2.0f * 3.14159265f + 1e-3f or
+			    not std::isfinite(d.cylinder.aspect_ratio) or d.cylinder.aspect_ratio <= 0.0f)
+				continue;
+			out.push_back(overlay_t{
+			        .kind = overlay_t::kind_t::cylinder,
+			        .flags = flags,
+			        .pose = xrt_cast(d.cylinder.pose),
+			        .params = {d.cylinder.radius, d.cylinder.central_angle, d.cylinder.aspect_ratio},
+			});
+		}
+	}
+	return out;
+}
+
 } // namespace
 
 namespace wivrn
@@ -690,6 +765,8 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	vk::Semaphore depth_compute_sem = nullptr;
 	bool try_external_depth = false;
 	uint64_t prev_compositor_frame_id = 0;
+	std::array<std::optional<XrPosef>, 2> sw_hands{};
+	std::vector<to_headset::spacewarp_data_shard::overlay_t> sw_overlays;
 	{
 		std::lock_guard depth_lock(depth_mutex);
 		const int64_t now_ns = os_monotonic_get_ns();
@@ -707,22 +784,31 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		const bool depth_wanted = depth_cap != nullptr and (fps_div > 1 or force_depth_capture);
 		if (depth_wanted)
 		{
+			const int64_t hand_time_ns = app_display_time_ns > 0 ? app_display_time_ns : frame.rendering.predicted_display_time_ns;
+			sw_hands = session.get_spacewarp_hand_poses(hand_time_ns);
+			sw_overlays = extract_spacewarp_overlays(layer_accum);
+
 			// Priority 1: Native OpenXR XRT_LAYER_PROJECTION_DEPTH
 			if (native_depth)
 			{
 				native_depth->frame_idx = cur_frame_id;
 				native_depth->discontinuity = (last_depth_source != depth_source_kind::native_openxr);
+				native_depth->hands = sw_hands;
+				native_depth->overlays = std::move(sw_overlays);
 				depth_compute_wait = depth_cap->submit_native_depth(*native_depth);
 				if (depth_compute_wait)
 				{
 					depth_compute_sem = depth_cap->compute_semaphore();
 					active_depth_cap = depth_cap;
 				}
+				if (last_depth_source != depth_source_kind::native_openxr)
+					ext_app_delta.reset();
 				last_depth_source = depth_source_kind::native_openxr;
 			}
 			else if (native_depth_misaligned)
 			{
 				depth_cap->submit_discontinuity(cur_frame_id, 0);
+				ext_app_delta.reset();
 				last_depth_source = depth_source_kind::none;
 			}
 			// Priority 2: Stage 3 external depth IPC sidecar
@@ -731,7 +817,14 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 				// Paired by application frame on ext_depth_thread, without blocking the commit
 				{
 					std::lock_guard lock(ext_req_mutex);
-					ext_requests.push_back({.app_display_time_ns = app_display_time_ns, .frame_id = cur_frame_id, .commit_ns = now_ns});
+					ext_requests.push_back({
+					        .app_display_time_ns = app_display_time_ns,
+					        .frame_id = cur_frame_id,
+					        .commit_ns = now_ns,
+					        .eye_pose = view_info.pose,
+					        .hands = sw_hands,
+					        .overlays = std::move(sw_overlays),
+					});
 				}
 				ext_req_cv.notify_one();
 			}
@@ -744,12 +837,14 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 			else if (last_depth_source != depth_source_kind::none)
 			{
 				depth_cap->submit_discontinuity(cur_frame_id, 0);
+				ext_app_delta.reset();
 				last_depth_source = depth_source_kind::none;
 			}
 		}
 		else if (depth_cap and last_depth_source != depth_source_kind::none)
 		{
 			depth_cap->submit_discontinuity(cur_frame_id, 0);
+			ext_app_delta.reset();
 			last_depth_source = depth_source_kind::none;
 		}
 		last_compositor_frame_id = cur_frame_id;
@@ -778,7 +873,10 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		{
 			std::lock_guard depth_lock(depth_mutex);
 			if (depth_cap and last_depth_source == depth_source_kind::external_ipc)
+			{
+				ext_app_delta.reset();
 				depth_cap->submit_discontinuity(cur_frame_id, spacewarp_flag_external_src);
+			}
 		}
 	}
 	else
@@ -817,30 +915,11 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 				        ext_depth_scratch);
 				if (st == external_depth_receiver::acquire_status::ok)
 				{
-					if (ext_depth_scratch.discontinuity_only)
-					{
-						depth_cap->submit_discontinuity(cur_frame_id, spacewarp_flag_external_src);
-					}
-					else
-					{
-						uint8_t flags = ext_depth_scratch.flags;
-						if (last_depth_source != depth_source_kind::external_ipc)
-							flags |= spacewarp_flag_discontinuity;
-						depth_cap->submit_cpu_depth(
-						        cur_frame_id,
-						        ext_depth_scratch.width,
-						        ext_depth_scratch.height,
-						        ext_depth_scratch.near_z,
-						        ext_depth_scratch.far_z,
-						        ext_depth_scratch.depth_format,
-						        ext_depth_scratch.precision_bits,
-						        flags,
-						        ext_depth_scratch.pixels);
-					}
-					last_depth_source = depth_source_kind::external_ipc;
+					submit_external_depth_locked(cur_frame_id, view_info.pose, sw_hands, sw_overlays, ext_depth_scratch);
 				}
 				else if (st == external_depth_receiver::acquire_status::timed_out)
 				{
+					ext_app_delta.reset();
 					depth_cap->submit_discontinuity(cur_frame_id, spacewarp_flag_external_src);
 					last_depth_source = depth_source_kind::none;
 				}
@@ -848,11 +927,13 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 				          st == external_depth_receiver::acquire_status::no_new_frame) and
 				         last_depth_source == depth_source_kind::external_ipc)
 				{
+					ext_app_delta.reset();
 					depth_cap->submit_discontinuity(cur_frame_id, spacewarp_flag_external_src);
 				}
 				else if (st == external_depth_receiver::acquire_status::no_producer and
 				         last_depth_source != depth_source_kind::none)
 				{
+					ext_app_delta.reset();
 					depth_cap->submit_discontinuity(cur_frame_id, 0);
 					last_depth_source = depth_source_kind::none;
 				}
@@ -1130,6 +1211,11 @@ compositor::~compositor()
 	comp_multi_set_frame_predicted_hook(nullptr, nullptr);
 	ext_depth_thread.request_stop();
 	ext_req_cv.notify_all();
+	{
+		std::lock_guard depth_lock(depth_mutex);
+		if (external_depth)
+			external_depth->cancel_waits();
+	}
 	if (ext_depth_thread.joinable())
 		ext_depth_thread.join();
 	u_var_remove_root(this);
@@ -1217,13 +1303,114 @@ void compositor::on_app_frame_predicted(void * self, int64_t frame_id, int64_t p
 void compositor::set_app_frame_target()
 {
 	std::lock_guard lock(app_frame_mutex);
-	app_frame_target = external_depth ? &*external_depth : nullptr;
+	app_frame_target = external_depth.get();
 }
 
 void compositor::clear_app_frame_target()
 {
 	std::lock_guard lock(app_frame_mutex);
 	app_frame_target = nullptr;
+}
+
+void compositor::submit_external_depth_locked(
+        uint64_t frame_id,
+        const std::array<XrPosef, 2> & eye_pose,
+        const std::array<std::optional<XrPosef>, 2> & hands,
+        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays,
+        const external_depth_receiver::acquired_frame & frame)
+{
+	if (frame.discontinuity_only)
+	{
+		ext_app_delta.reset();
+		depth_cap->submit_discontinuity(frame_id, spacewarp_flag_external_src);
+		last_depth_source = depth_source_kind::external_ipc;
+		return;
+	}
+
+	const bool src_discontinuity =
+	        (last_depth_source != depth_source_kind::external_ipc) or
+	        ((frame.flags & spacewarp_flag_discontinuity) != 0);
+
+	const auto delta = ext_app_delta.update({
+	        .frame_id = frame_id,
+	        .eye_pose = eye_pose,
+	        .has_camera_pose = frame.has_camera_pose,
+	        .view_matrix = frame.view_matrix,
+	        .pose_flags = frame.pose_flags,
+	        .ipd_world = frame.ipd_world,
+	        .near_z = frame.near_z,
+	        .far_z = frame.far_z,
+	        .discontinuity = src_discontinuity,
+	});
+
+	uint8_t flags = frame.flags;
+	if (src_discontinuity or delta.force_discontinuity)
+		flags |= spacewarp_flag_discontinuity;
+
+	depth_cap->submit_cpu_depth(
+	        frame_id,
+	        frame.width,
+	        frame.height,
+	        delta.scaled_near_z,
+	        delta.scaled_far_z,
+	        frame.depth_format,
+	        frame.precision_bits,
+	        flags,
+	        frame.pixels,
+	        delta.app_delta,
+	        hands,
+	        overlays);
+	last_depth_source = depth_source_kind::external_ipc;
+
+	using d_st = spacewarp_app_delta_tracker::status;
+	switch (delta.st)
+	{
+		case d_st::ok:
+			++ext_delta_diag.ok;
+			ext_delta_diag.last_scale = delta.scale;
+			break;
+		case d_st::first_frame:
+			++ext_delta_diag.first;
+			ext_delta_diag.last_scale = delta.scale;
+			break;
+		case d_st::no_pose:
+			++ext_delta_diag.no_pose;
+			break;
+		case d_st::dual_eye_mismatch:
+			++ext_delta_diag.mismatch;
+			break;
+		case d_st::teleport:
+			++ext_delta_diag.teleport;
+			break;
+		case d_st::oblique_proj:
+		case d_st::invalid_matrix:
+		case d_st::bad_ipd_or_scale:
+		case d_st::handedness_flip:
+		case d_st::scale_jump:
+			++ext_delta_diag.other_rej;
+			break;
+	}
+
+	const int64_t now_ns = os_monotonic_get_ns();
+	if (ext_delta_diag.last_log_ns == 0)
+	{
+		ext_delta_diag.last_log_ns = now_ns;
+	}
+	else if (now_ns - ext_delta_diag.last_log_ns >= 5'000'000'000LL)
+	{
+		U_LOG_I("SpaceWarp app_delta: ok=%u first=%u no_pose=%u mismatch=%u teleport=%u other_rej=%u scale=%.3f",
+		        ext_delta_diag.ok,
+		        ext_delta_diag.first,
+		        ext_delta_diag.no_pose,
+		        ext_delta_diag.mismatch,
+		        ext_delta_diag.teleport,
+		        ext_delta_diag.other_rej,
+		        ext_delta_diag.last_scale);
+		const float keep_scale = ext_delta_diag.last_scale;
+		ext_delta_diag = {};
+		ext_delta_diag.last_scale = keep_scale;
+		ext_delta_diag.last_log_ns = now_ns;
+	}
 }
 
 void compositor::ext_depth_work(std::stop_token stop)
@@ -1238,25 +1425,58 @@ void compositor::ext_depth_work(std::stop_token stop)
 	using status = external_depth_receiver::acquire_status;
 	using outcome = external_depth_receiver::pairing_outcome;
 
-	while (not stop.stop_requested())
-	{
-		ext_depth_request req;
-		{
-			std::unique_lock lock(ext_req_mutex);
+	std::deque<ext_depth_request> pending;
+	auto drain_requests = [&](bool block_if_empty) {
+		std::unique_lock lock(ext_req_mutex);
+		if (block_if_empty and pending.empty())
 			ext_req_cv.wait(lock, stop, [&] { return not ext_requests.empty(); });
-			if (ext_requests.empty())
-				continue;
-			req = ext_requests.front();
+		while (not ext_requests.empty())
+		{
+			pending.push_back(std::move(ext_requests.front()));
 			ext_requests.pop_front();
 		}
+	};
 
-		while (true)
+	while (not stop.stop_requested())
+	{
+		drain_requests(true);
+		if (pending.empty())
+			continue;
+
+		// Cap backlog so a stalled producer never piles up stale requests
+		while (pending.size() > 4)
 		{
-			bool done = false;
+			auto dropped = std::move(pending.front());
+			pending.pop_front();
+			std::lock_guard depth_lock(depth_mutex);
+			if (depth_cap and external_depth)
 			{
-				std::lock_guard depth_lock(depth_mutex);
-				if (not depth_cap or not external_depth)
-					break;
+				external_depth->record_pairing(outcome::late, 0);
+				if (last_depth_source == depth_source_kind::external_ipc)
+				{
+					ext_app_delta.reset();
+					depth_cap->submit_discontinuity(dropped.frame_id, spacewarp_flag_external_src);
+				}
+			}
+		}
+
+		std::shared_ptr<external_depth_receiver> wait_ext;
+		uint64_t seen_gen = 0;
+		int64_t wait_us = 0;
+
+		{
+			std::lock_guard depth_lock(depth_mutex);
+			if (not depth_cap or not external_depth)
+			{
+				pending.clear();
+				continue;
+			}
+			wait_ext = external_depth;
+			seen_gen = wait_ext->notify_generation();
+
+			while (not pending.empty())
+			{
+				const auto & req = pending.front();
 				const int64_t now_ns = os_monotonic_get_ns();
 				bool overwritten = false;
 				const status st = external_depth->match_app_frame(req.app_display_time_ns, now_ns, ext_pair_scratch, overwritten);
@@ -1265,54 +1485,47 @@ void compositor::ext_depth_work(std::stop_token stop)
 				if (st == status::ok)
 				{
 					external_depth->record_pairing(outcome::matched, now_ns - req.commit_ns);
-					if (ext_pair_scratch.discontinuity_only)
-						depth_cap->submit_discontinuity(req.frame_id, spacewarp_flag_external_src);
-					else
-					{
-						uint8_t flags = ext_pair_scratch.flags;
-						if (last_depth_source != depth_source_kind::external_ipc)
-							flags |= spacewarp_flag_discontinuity;
-						depth_cap->submit_cpu_depth(
-						        req.frame_id,
-						        ext_pair_scratch.width,
-						        ext_pair_scratch.height,
-						        ext_pair_scratch.near_z,
-						        ext_pair_scratch.far_z,
-						        ext_pair_scratch.depth_format,
-						        ext_pair_scratch.precision_bits,
-						        flags,
-						        ext_pair_scratch.pixels);
-					}
-					last_depth_source = depth_source_kind::external_ipc;
-					done = true;
+					submit_external_depth_locked(req.frame_id, req.eye_pose, req.hands, req.overlays, ext_pair_scratch);
+					pending.pop_front();
+					continue;
 				}
-				else if (st == status::timed_out)
+				if (st == status::timed_out)
 				{
 					external_depth->record_pairing(outcome::other, 0);
+					ext_app_delta.reset();
 					depth_cap->submit_discontinuity(req.frame_id, spacewarp_flag_external_src);
 					last_depth_source = depth_source_kind::none;
-					done = true;
+					pending.pop_front();
+					continue;
 				}
-				else if (overwritten or expired or (st == status::stale_or_torn) or
-				         (st == status::no_producer and not external_depth->tags_app_frames()))
+				if (overwritten or expired or (st == status::stale_or_torn) or (st == status::no_producer))
 				{
 					external_depth->record_pairing(overwritten ? outcome::overwritten : expired ? outcome::late
 					                                                                          : outcome::other,
 					                               0);
 					if (st == status::no_producer and last_depth_source != depth_source_kind::none)
 					{
+						ext_app_delta.reset();
 						depth_cap->submit_discontinuity(req.frame_id, 0);
 						last_depth_source = depth_source_kind::none;
 					}
 					else if (last_depth_source == depth_source_kind::external_ipc)
+					{
+						ext_app_delta.reset();
 						depth_cap->submit_discontinuity(req.frame_id, spacewarp_flag_external_src);
-					done = true;
+					}
+					pending.pop_front();
+					continue;
 				}
-			}
-			if (done)
+
+				const int64_t rem_ns = (req.commit_ns + late_ns) - now_ns;
+				wait_us = std::clamp<int64_t>((rem_ns + 999) / 1000, 100, 1000);
 				break;
-			std::this_thread::sleep_for(std::chrono::microseconds(250));
+			}
 		}
+
+		if (not pending.empty() and wait_ext and wait_us > 0 and not stop.stop_requested())
+			wait_ext->wait_for_notify(seen_gen, std::chrono::microseconds(wait_us));
 	}
 }
 
@@ -1327,19 +1540,23 @@ void compositor::configure_spacewarp_depth(uint16_t width, uint16_t height, dept
 
 	auto new_depth_cap = std::make_shared<depth_capture>(vk, clamped_w, clamped_h, wrap_depth_sink(std::move(sink)));
 	std::shared_ptr<depth_capture> old_depth_cap;
+	std::shared_ptr<external_depth_receiver> old_external_depth;
 
 	{
 		std::lock_guard depth_lock(depth_mutex);
 		clear_app_frame_target();
-		external_depth.reset();
+		if (external_depth)
+			external_depth->cancel_waits();
+		old_external_depth = std::move(external_depth);
 		old_depth_cap = std::exchange(depth_cap, std::move(new_depth_cap));
+		ext_app_delta.reset();
 		last_depth_source = depth_source_kind::none;
 
 		if (auto conf = configuration(); conf.external_depth.enabled)
 		{
 			try
 			{
-				external_depth.emplace(external_depth_receiver::config{
+				external_depth = std::make_shared<external_depth_receiver>(external_depth_receiver::config{
 				        .shm_path = conf.external_depth.shm_path,
 				        .udp_port = conf.external_depth.udp_port,
 				        .max_frame_age = conf.external_depth.max_frame_age,
@@ -1357,7 +1574,7 @@ void compositor::configure_spacewarp_depth(uint16_t width, uint16_t height, dept
 		}
 		set_app_frame_target();
 	}
-	// old_depth_cap drains & joins outside depth_mutex
+	// old_depth_cap & old_external_depth drain & join outside depth_mutex
 }
 
 void compositor::set_depth_sink(depth_sink_fn sink)
@@ -1381,6 +1598,7 @@ depth_sink_fn compositor::wrap_depth_sink(depth_sink_fn sink)
 void compositor::disable_spacewarp_depth(bool even_if_forced)
 {
 	std::shared_ptr<depth_capture> old_depth_cap;
+	std::shared_ptr<external_depth_receiver> old_external_depth;
 	{
 		std::lock_guard depth_lock(depth_mutex);
 		if (force_depth_capture and not even_if_forced)
@@ -1390,12 +1608,14 @@ void compositor::disable_spacewarp_depth(bool even_if_forced)
 			return;
 		}
 		clear_app_frame_target();
-		external_depth.reset();
+		if (external_depth)
+			external_depth->cancel_waits();
+		old_external_depth = std::move(external_depth);
 		old_depth_cap = std::move(depth_cap);
-		depth_cap.reset();
+		ext_app_delta.reset();
 		last_depth_source = depth_source_kind::none;
 	}
-	// old_depth_cap drains & joins its sender thread here, outside depth_mutex
+	// old_depth_cap & old_external_depth drain & join outside depth_mutex
 }
 
 void compositor::resume()

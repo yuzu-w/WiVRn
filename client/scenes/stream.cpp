@@ -486,6 +486,11 @@ void scenes::stream::on_focused()
 	last_should_render = false;
 	runtime_half_rate_streak = 0;
 	last_runtime_throttled = false;
+	spacewarp_gpu_boost_active = false;
+	{
+		std::unique_lock lock(frames_mutex);
+		last_displayed_frame_index.reset();
+	}
 	sync_fps_divider();
 
 	gui_status_last_change = instance.now();
@@ -631,12 +636,14 @@ void scenes::stream::on_unfocused()
 	apps.reset();
 
 	imgui_ctx.reset();
+	update_spacewarp_gpu_boost(false);
 	spacewarp.reset();
 	spacewarp_discontinuity = true;
 }
 
 scenes::stream::~stream()
 {
+	update_spacewarp_gpu_boost(false);
 	exit();
 
 	if (tracking_thread && tracking_thread->joinable())
@@ -735,16 +742,60 @@ std::array<std::shared_ptr<shard_accumulator::blit_handle>, 3> scenes::stream::c
 	std::array<std::shared_ptr<shard_accumulator::blit_handle>, decoder_count> result;
 	if (not common_frames.empty())
 	{
-		auto min = std::ranges::min_element(common_frames,
-		                                    std::ranges::less{},
-		                                    [display_time](auto frame) {
-			                                    if (not frame)
-				                                    return std::numeric_limits<XrTime>::max();
-			                                    return std::abs(frame->view_info.display_time - display_time);
-		                                    });
+		auto pick_closest = [display_time](auto begin, auto end) {
+			return std::min_element(begin,
+			                        end,
+			                        [display_time](auto a, auto b) {
+				                        const auto da = a ? std::abs(a->view_info.display_time - display_time) : std::numeric_limits<XrTime>::max();
+				                        const auto db = b ? std::abs(b->view_info.display_time - display_time) : std::numeric_limits<XrTime>::max();
+				                        return da < db;
+			                        });
+		};
 
-		assert(*min);
-		auto frame_index = (*min)->feedback.frame_index;
+		shard_accumulator::blit_handle * chosen = nullptr;
+		if (active_fps_divider > 1)
+		{
+			// In half-rate AppSW mode, prefer fresh undisplayed frames strictly newer than the last
+			// displayed frame so half-period phase jitter never re-selects frame N while N+1 is ready
+			// (which otherwise triggers a repeat + index-gap pair of FRAME_SKIPs).
+			inplace_vector<shard_accumulator::blit_handle *, image_buffer_size> fresh;
+			if (last_displayed_frame_index)
+			{
+				for (auto * f: common_frames)
+				{
+					if (f and f->feedback.times_displayed == 0 and f->feedback.frame_index > *last_displayed_frame_index)
+						fresh.push_back(f);
+				}
+				// Handle stream restart / backward frame_index jump
+				if (fresh.empty() and std::ranges::all_of(common_frames, [this](auto * f) {
+					    return f and f->feedback.frame_index + 16 < *last_displayed_frame_index;
+				    }))
+				{
+					for (auto * f: common_frames)
+					{
+						if (f and f->feedback.times_displayed == 0)
+							fresh.push_back(f);
+					}
+				}
+			}
+			else
+			{
+				for (auto * f: common_frames)
+				{
+					if (f and f->feedback.times_displayed == 0)
+						fresh.push_back(f);
+				}
+			}
+
+			if (not fresh.empty())
+				chosen = *pick_closest(fresh.begin(), fresh.end());
+		}
+
+		if (not chosen)
+			chosen = *pick_closest(common_frames.begin(), common_frames.end());
+
+		assert(chosen);
+		auto frame_index = chosen->feedback.frame_index;
 		for (auto [i, decoder]: utils::enumerate(decoders))
 		{
 			if (alpha or i < view_count)
@@ -1165,6 +1216,14 @@ void scenes::stream::render(const XrFrameState & frame_state)
 			boost::pfr::for_each_field(timestamps, [n = 1, &timestamps2](float & t) mutable {
 				t = (timestamps2[n++] - timestamps2[0]) * application::get_physical_device_properties().limits.timestampPeriod / 1e9;
 			});
+			if (spacewarp)
+			{
+				const float defov_ms = std::max(0.0f, timestamps.defoveate_time * 1000.0f);
+				const float sw_ms = std::max(0.0f, (timestamps.gpu_time - timestamps.defoveate_time) * 1000.0f);
+				spacewarp_depth_stats.defov_ms_sum += defov_ms;
+				spacewarp_depth_stats.sw_ms_sum += sw_ms;
+				++spacewarp_depth_stats.gpu_samples;
+			}
 		}
 	}
 
@@ -1247,6 +1306,12 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	// If no such frame exists, use the latest frame for each decoder
 	auto select_frames = [&]() {
 		current_blit_handles = common_frame(frame_state.predictedDisplayTime);
+		if (current_blit_handles[0] and current_blit_handles[1] and
+		    current_blit_handles[0]->feedback.frame_index == current_blit_handles[1]->feedback.frame_index)
+		{
+			std::unique_lock lock(frames_mutex);
+			last_displayed_frame_index = current_blit_handles[0]->feedback.frame_index;
+		}
 		// Sample after common_frame (and after swapchain.wait() in the late
 		// selection path) so feedback.blitted reflects the actual selection time
 		// and is never earlier than received_from_decoder.
@@ -1480,6 +1545,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		                      {scale, scale, scale, 1.},
 		                      {bias, bias, bias, 0.},
 		                      image_index);
+		command_buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 1);
 
 		std::optional<stream_spacewarp::acquired_frame> sw_frame;
 		std::optional<std::array<XrCompositionLayerSpaceWarpInfoFB, view_count>> space_warp_info;
@@ -1491,6 +1557,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		        spacewarp->live_enabled() and
 		        not is_gui_interactable() and
 		        (not frame_cropped or application::get_hmd_traits().spacewarp_allow_cropped_fov);
+		update_spacewarp_gpu_boost(submit_spacewarp and spacewarp->gpu_boost_enabled());
 		if (submit_spacewarp)
 		{
 			try
@@ -1535,12 +1602,29 @@ void scenes::stream::render(const XrFrameState & frame_state)
 					{
 						const auto rx = depth_receiver->get_stats();
 						const uint64_t avg_decode_us = rx.frames_decoded ? (rx.decode_time_ns / rx.frames_decoded) / 1000 : 0;
-						spdlog::info("SpaceWarp depth: real={} marker={} missing={} idle={} forced={} | rx shards={} dup={} invalid={} stale={} decoded={} failed={} evicted={} queue_drop={} avg_decode_us={}",
+						const float avg_defov_ms = spacewarp_depth_stats.gpu_samples ? (spacewarp_depth_stats.defov_ms_sum / spacewarp_depth_stats.gpu_samples) : 0.0f;
+						const float avg_sw_ms = spacewarp_depth_stats.gpu_samples ? (spacewarp_depth_stats.sw_ms_sum / spacewarp_depth_stats.gpu_samples) : 0.0f;
+						spdlog::info("SpaceWarp depth: real={} marker={} missing={} idle={} forced={} delta(used/none/mis/rej/off)={}/{}/{}/{}/{} skip(rep/gap/dt/pose/disc/oth)={}/{}/{}/{}/{}/{} ov={} hands={} gpu(defov/sw)={:.2f}/{:.2f}ms | rx shards={} dup={} invalid={} stale={} decoded={} failed={} evicted={} queue_drop={} avg_decode_us={}",
 						             spacewarp_depth_stats.real,
 						             spacewarp_depth_stats.marker,
 						             spacewarp_depth_stats.missing,
 						             spacewarp_depth_stats.idle,
 						             spacewarp_depth_stats.forced,
+						             spacewarp_depth_stats.delta_used,
+						             spacewarp_depth_stats.delta_none,
+						             spacewarp_depth_stats.delta_mismatch,
+						             spacewarp_depth_stats.delta_rejected,
+						             spacewarp_depth_stats.delta_off,
+						             spacewarp_depth_stats.skip_repeated,
+						             spacewarp_depth_stats.skip_idx_gap,
+						             spacewarp_depth_stats.skip_dt_jump,
+						             spacewarp_depth_stats.skip_pose_jump,
+						             spacewarp_depth_stats.skip_disc,
+						             spacewarp_depth_stats.skip_other,
+						             spacewarp_depth_stats.overlay_frames,
+						             spacewarp_depth_stats.hand_frames,
+						             avg_defov_ms,
+						             avg_sw_ms,
 						             rx.shards_received,
 						             rx.shards_duplicate,
 						             rx.shards_invalid,
@@ -1586,10 +1670,62 @@ void scenes::stream::render(const XrFrameState & frame_state)
 				        .external_discontinuity = spacewarp_discontinuity.exchange(false),
 				        .pose = pose,
 				        .fov = fov,
+				        .app_delta = sw_depth.frame ? sw_depth.frame->app_delta : std::nullopt,
+				        .hands = depth_frame ? depth_frame->hands : std::array<std::optional<XrPosef>, 2>{},
+				        .overlays = depth_frame ? std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t>(depth_frame->overlays)
+				                                : std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t>{},
 				        .depth = sw_depth,
 				        .flow = flow_frame.get(),
 				};
 				space_warp_info = spacewarp->record(command_buffer, *sw_frame, sw_input);
+				if (spacewarp->last_overlay_count() > 0)
+					++spacewarp_depth_stats.overlay_frames;
+				if (spacewarp->last_active_hands() > 0)
+					++spacewarp_depth_stats.hand_frames;
+				switch (spacewarp->last_skip_reason())
+				{
+					case stream_spacewarp::skip_reason::none:
+						break;
+					case stream_spacewarp::skip_reason::repeated:
+						++spacewarp_depth_stats.skip_repeated;
+						break;
+					case stream_spacewarp::skip_reason::idx_gap:
+						++spacewarp_depth_stats.skip_idx_gap;
+						break;
+					case stream_spacewarp::skip_reason::dt_jump:
+						++spacewarp_depth_stats.skip_dt_jump;
+						break;
+					case stream_spacewarp::skip_reason::pose_jump:
+						++spacewarp_depth_stats.skip_pose_jump;
+						break;
+					case stream_spacewarp::skip_reason::ext_disc:
+					case stream_spacewarp::skip_reason::depth_disc:
+						++spacewarp_depth_stats.skip_disc;
+						break;
+					default:
+						++spacewarp_depth_stats.skip_other;
+						break;
+				}
+				switch (spacewarp->last_app_delta_status())
+				{
+					case stream_spacewarp::app_delta_status::used:
+						++spacewarp_depth_stats.delta_used;
+						break;
+					case stream_spacewarp::app_delta_status::none:
+						++spacewarp_depth_stats.delta_none;
+						break;
+					case stream_spacewarp::app_delta_status::mismatch:
+						++spacewarp_depth_stats.delta_mismatch;
+						break;
+					case stream_spacewarp::app_delta_status::rejected:
+						++spacewarp_depth_stats.delta_rejected;
+						break;
+					case stream_spacewarp::app_delta_status::off:
+						++spacewarp_depth_stats.delta_off;
+						break;
+					case stream_spacewarp::app_delta_status::not_applicable:
+						break;
+				}
 				switch (spacewarp->last_flow_status())
 				{
 					case stream_spacewarp::flow_status::used:
@@ -1658,7 +1794,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		}
 #endif
 
-		command_buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 1);
+		command_buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 2);
 
 		command_buffer.end();
 		vk::SubmitInfo submit_info;
@@ -1911,6 +2047,10 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
 		defoveator->reset_pipelines();
 	if (spacewarp)
 		spacewarp->reset_history();
+	{
+		std::unique_lock fl(frames_mutex);
+		last_displayed_frame_index.reset();
+	}
 	spacewarp_discontinuity = true;
 }
 
@@ -1977,6 +2117,19 @@ void scenes::stream::ensure_swapchain(bool cropped, uint32_t width, uint32_t hei
 	}
 }
 
+void scenes::stream::update_spacewarp_gpu_boost(bool enable)
+{
+	if (not application::get_config().high_power_mode)
+		enable = false;
+	if (enable == spacewarp_gpu_boost_active)
+		return;
+	spacewarp_gpu_boost_active = enable;
+	const XrPerfSettingsLevelEXT level =
+	        enable ? XR_PERF_SETTINGS_LEVEL_BOOST_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+	session.set_performance_level(XR_PERF_SETTINGS_DOMAIN_GPU_EXT, level);
+	spdlog::info("XR_FB_space_warp GPU performance level: {}", enable ? "BOOST" : "SUSTAINED_HIGH");
+}
+
 void scenes::stream::ensure_spacewarp(bool enable)
 {
 	if (enable)
@@ -1997,6 +2150,7 @@ void scenes::stream::ensure_spacewarp(bool enable)
 	}
 	else if (spacewarp)
 	{
+		update_spacewarp_gpu_boost(false);
 		spacewarp.reset();
 		spacewarp_discontinuity = true;
 	}

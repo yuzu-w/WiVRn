@@ -20,6 +20,7 @@
 
 #include "spacewarp_codec.h"
 #include "vk/allocation.h"
+#include "wivrn_packets.h"
 #include "xrt/xrt_defines.h"
 
 #include <array>
@@ -52,6 +53,9 @@ struct encoded_depth_frame
 	spacewarp_compression compression = spacewarp_compression::zlib_med_bs;
 	uint8_t precision_bits = spacewarp_default_precision_bits;
 	uint8_t flags = 0;                           // bitmask of spacewarp_flags
+	std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta;
+	std::array<std::optional<XrPosef>, 2> hands{};
+	std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays; // valid for the duration of the sink callback
 	std::span<const uint8_t> compressed_payload; // valid for the duration of the sink callback
 	std::span<const uint16_t> codes;             // uncompressed planar stereo codes, same lifetime
 };
@@ -74,6 +78,8 @@ public:
 		std::array<float, 2> max_depth{1.0f, 1.0f};
 		bool flip_y = false;
 		bool discontinuity = false;
+		std::array<std::optional<XrPosef>, 2> hands{};
+		std::vector<to_headset::spacewarp_data_shard::overlay_t> overlays;
 	};
 
 	depth_capture(vk_bundle & vk, uint16_t target_width, uint16_t target_height, depth_sink_fn sink = {});
@@ -126,7 +132,10 @@ public:
 	        spacewarp_depth_format format,
 	        uint8_t precision_bits,
 	        uint8_t flags,
-	        std::span<const uint16_t> planar_stereo);
+	        std::span<const uint16_t> planar_stereo,
+	        std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta = std::nullopt,
+	        const std::array<std::optional<XrPosef>, 2> & hands = {},
+	        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays = {});
 
 	// Emits a zero-payload discontinuity notification for frame_idx so the headset asserts FRAME_SKIP_BIT.
 	void submit_discontinuity(uint64_t frame_idx, uint8_t extra_flags = 0);
@@ -156,6 +165,9 @@ private:
 		spacewarp_depth_format format = spacewarp_depth_format::d16_log_depth;
 		uint8_t precision_bits = spacewarp_default_precision_bits;
 		uint8_t flags = 0;
+		std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta;
+		std::array<std::optional<XrPosef>, 2> hands{};
+		std::vector<to_headset::spacewarp_data_shard::overlay_t> overlays;
 		slot_mode mode = slot_mode::discontinuity_only;
 
 		// Used for Stage 3 external CPU depth frames (size <= 2 * 512 * 512 uint16_t)

@@ -62,6 +62,7 @@ struct fake_encoded_depth_frame
 	spacewarp_compression compression = spacewarp_compression::zlib_med_bs;
 	uint8_t precision_bits = spacewarp_default_precision_bits;
 	uint8_t flags = 0;
+	std::optional<shard_t::app_delta_t> app_delta;
 	std::span<const uint8_t> compressed_payload;
 };
 
@@ -589,6 +590,124 @@ void test_worker_thread()
 	CHECK(r.lookup(739) == nullptr);
 	CHECK(not r.active(std::chrono::seconds(10)));
 }
+
+void test_app_delta_roundtrip_and_validation()
+{
+	// Valid app_delta round-trip
+	{
+		receiver r(receiver::threading::inline_decode);
+		auto f = make_frame(50, 64, 64, 77);
+		f.shards[0].header->app_delta = shard_t::app_delta_t{
+		        .prev_frame_idx = 49,
+		        .pose = {
+		                .orientation = {0.0f, 0.0f, 0.0f, 1.0f},
+		                .position = {-0.1f, 0.02f, 0.3f},
+		        },
+		};
+		for (auto & s: f.shards)
+			r.push_shard(copy(s));
+		auto d = r.lookup(50);
+		CHECK(d);
+		CHECK(d->app_delta.has_value());
+		CHECK(d->app_delta->prev_frame_idx == 49);
+		CHECK(d->app_delta->pose.position.x == -0.1f);
+		CHECK(d->app_delta->pose.orientation.w == 1.0f);
+	}
+
+	// Reject prev_frame_idx == frame_idx, NaN pose, and zero quaternion
+	auto expect_reject = [](uint64_t frame_idx, shard_t::app_delta_t bad) {
+		receiver r(receiver::threading::inline_decode);
+		auto f = make_frame(frame_idx, 32, 32, 78);
+		f.shards[0].header->app_delta = bad;
+		for (auto & s: f.shards)
+			r.push_shard(copy(s));
+		CHECK(r.lookup(frame_idx) == nullptr);
+		CHECK(r.get_stats().frames_rejected == 1);
+	};
+
+	expect_reject(60, {.prev_frame_idx = 60, .pose = {.orientation = {0, 0, 0, 1}, .position = {0, 0, 0}}});
+	expect_reject(61, {.prev_frame_idx = 60, .pose = {.orientation = {0, 0, 0, 1}, .position = {std::numeric_limits<float>::quiet_NaN(), 0, 0}}});
+	expect_reject(62, {.prev_frame_idx = 61, .pose = {.orientation = {0, 0, 0, 0}, .position = {0, 0, 0}}});
+	std::printf("[PASS] app_delta round-trip and malformed app_delta rejection\n");
+}
+
+void test_hands_and_overlays_roundtrip_and_validation()
+{
+	// Valid hands + quad/cylinder overlays round-trip
+	{
+		receiver r(receiver::threading::inline_decode);
+		auto f = make_frame(80, 64, 64, 91);
+		f.shards[0].header->hands[0] = XrPosef{.orientation = {0, 0, 0, 1}, .position = {-0.2f, 1.1f, -0.3f}};
+		f.shards[0].header->hands[1] = XrPosef{.orientation = {0, 0, 0, 1}, .position = {0.2f, 1.1f, -0.3f}};
+		f.shards[0].header->overlays = {
+		        shard_t::overlay_t{
+		                .kind = shard_t::overlay_t::kind_t::quad,
+		                .flags = shard_t::overlay_t::flag_eye_left | shard_t::overlay_t::flag_eye_right,
+		                .pose = {.orientation = {0, 0, 0, 1}, .position = {0.0f, 1.5f, -1.2f}},
+		                .params = {1.0f, 0.6f, 0.0f},
+		        },
+		        shard_t::overlay_t{
+		                .kind = shard_t::overlay_t::kind_t::cylinder,
+		                .flags = shard_t::overlay_t::flag_view_space | shard_t::overlay_t::flag_eye_left | shard_t::overlay_t::flag_eye_right,
+		                .pose = {.orientation = {0, 0, 0, 1}, .position = {0.0f, 0.0f, 0.0f}},
+		                .params = {2.0f, 1.2f, 1.5f},
+		        },
+		};
+		for (auto & s: f.shards)
+			r.push_shard(copy(s));
+		auto d = r.lookup(80);
+		CHECK(d);
+		CHECK(d->hands[0].has_value() and d->hands[0]->position.x == -0.2f);
+		CHECK(d->hands[1].has_value() and d->hands[1]->position.x == 0.2f);
+		CHECK(d->overlays.size() == 2);
+		CHECK(d->overlays[0].kind == shard_t::overlay_t::kind_t::quad);
+		CHECK(d->overlays[1].kind == shard_t::overlay_t::kind_t::cylinder);
+		CHECK((d->overlays[1].flags & shard_t::overlay_t::flag_view_space) != 0);
+	}
+
+	// Reject malformed hand pose, oversized overlay list, and invalid overlay dimensions
+	{
+		receiver r(receiver::threading::inline_decode);
+		auto f = make_frame(81, 32, 32, 92);
+		f.shards[0].header->hands[0] = XrPosef{.orientation = {0, 0, 0, 0}, .position = {0, 0, 0}};
+		for (auto & s: f.shards)
+			r.push_shard(copy(s));
+		CHECK(r.lookup(81) == nullptr);
+		CHECK(r.get_stats().frames_rejected == 1);
+	}
+	{
+		receiver r(receiver::threading::inline_decode);
+		auto f = make_frame(82, 32, 32, 93);
+		f.shards[0].header->overlays.assign(shard_t::max_overlays + 1,
+		                                    shard_t::overlay_t{
+		                                            .kind = shard_t::overlay_t::kind_t::quad,
+		                                            .flags = shard_t::overlay_t::flag_eye_left | shard_t::overlay_t::flag_eye_right,
+		                                            .pose = {.orientation = {0, 0, 0, 1}, .position = {0, 0, -1}},
+		                                            .params = {1, 1, 0},
+		                                    });
+		for (auto & s: f.shards)
+			r.push_shard(copy(s));
+		CHECK(r.lookup(82) == nullptr);
+		CHECK(r.get_stats().frames_rejected == 1);
+	}
+	{
+		receiver r(receiver::threading::inline_decode);
+		auto f = make_frame(83, 32, 32, 94);
+		f.shards[0].header->overlays = {
+		        shard_t::overlay_t{
+		                .kind = shard_t::overlay_t::kind_t::quad,
+		                .flags = shard_t::overlay_t::flag_eye_left | shard_t::overlay_t::flag_eye_right,
+		                .pose = {.orientation = {0, 0, 0, 1}, .position = {0, 0, -1}},
+		                .params = {-1.0f, 1.0f, 0.0f},
+		        },
+		};
+		for (auto & s: f.shards)
+			r.push_shard(copy(s));
+		CHECK(r.lookup(83) == nullptr);
+		CHECK(r.get_stats().frames_rejected == 1);
+	}
+	std::printf("[PASS] hands & overlays round-trip and malformed metadata rejection\n");
+}
 } // namespace
 
 int main()
@@ -602,6 +721,8 @@ int main()
 	test_ring_eviction();
 	test_stale_and_slot_eviction();
 	test_worker_thread();
+	test_app_delta_roundtrip_and_validation();
+	test_hands_and_overlays_roundtrip_and_validation();
 	std::printf("ALL spacewarp_depth_receiver tests PASSED\n");
 	return 0;
 }

@@ -16,18 +16,31 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #version 450
+#extension GL_EXT_multiview : require
 
-layout(push_constant) uniform pc_t
+struct eye_params_t
 {
 	mat4 prev_clip_from_cur_view;
 	vec4 cur_tan_lr_tb; // (tan(L), tan(R), tan(U), tan(D))
-	vec4 depth_params;  // (near_z, far_z, const_depth_m, log2(far_z / near_z))
-	vec4 mv_scale;      // (scale_x, scale_y, scale_z, const_ndc_z)
-	uint packed;        // view_index | depth_mode << 8 | flags << 16 (flags bit 0 = frame_skip)
-	uint reserved0;     // used by spacewarp_depth.frag.glsl
-	uint reserved1;
-	uint reserved2;
-} pc;
+	// Constant mode: (out_zn, out_zf, clamped_const_d, const_ndc_z)
+	// Real depth:    (out_zn, out_zf, enc_zn, enc_zf)
+	vec4 depth_params;
+	// Real depth precomputed constants: (enc_log_scale, z_ndc_a, z_ndc_b, min_depth_clamped)
+	vec4 depth_precomp;
+	vec4 hand_uv_aabb[2];
+	mat4 cur_hand_from_cur_view[2];
+	mat4 prev_clip_from_cur_view_hand[2];
+};
+
+layout(std140, set = 0, binding = 0) uniform frame_ubo_t
+{
+	eye_params_t eyes[2];
+	vec4 mv_scale;            // (scale_x, scale_y, scale_z, 0.0)
+	vec4 tex_params;          // (depth_w, depth_h, res_uv_scale_x, res_uv_scale_y)
+	vec4 residual_and_hand_xy; // (res_scale_x, res_scale_y, hand_center_x, hand_center_y)
+	vec4 hand_inv_r2_and_cz;  // (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
+	uvec4 control;            // (depth_mode, flags, hand_mask, reserved)
+} ubo;
 
 #ifdef VERT_SHADER
 
@@ -41,10 +54,11 @@ void main()
 	// Vertex 2: uv=(0,2) -> (-1,+3)
 	vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 	outUV = uv;
-	// Stage 1 writes uniform Standard-Z depth via fixed-function rasterizer
-	// (no gl_FragDepth -> preserves Adreno UBWC depth compression).
-	// Stage 2 passes pc.mv_scale.w = 0.0 and overrides depth in fragment shader.
-	gl_Position = vec4(uv * 2.0 - 1.0, pc.mv_scale.w, 1.0);
+	// Stage 1 / frame_skip writes uniform Standard-Z depth via fixed-function rasterizer
+	// (no gl_FragDepth -> preserves Adreno Early-Z and UBWC depth compression).
+	// Stage 2 real-depth sets depth_mode != 0 so vertex Z is 0.0 and spacewarp_depth.frag writes gl_FragDepth.
+	float vert_z = (ubo.control.x == 0u) ? ubo.eyes[gl_ViewIndex].depth_params.w : 0.0;
+	gl_Position = vec4(uv * 2.0 - 1.0, vert_z, 1.0);
 }
 
 #endif
@@ -56,25 +70,26 @@ layout(location = 0) out vec4 outMotionVector;
 
 void main()
 {
-	if (((pc.packed >> 16) & 1u) != 0u)
+	if ((ubo.control.y & 1u) != 0u)
 	{
 		outMotionVector = vec4(0.0);
 		return;
 	}
 
-	float d = clamp(pc.depth_params.z, pc.depth_params.x, pc.depth_params.y);
-	float z_ndc_cur = pc.mv_scale.w;
+	const eye_params_t eye = ubo.eyes[gl_ViewIndex];
+	float d = clamp(eye.depth_params.z, eye.depth_params.x, eye.depth_params.y);
+	float z_ndc_cur = eye.depth_params.w;
 
 	// Reconstruct current eye-space position (right-handed, -Z forward)
 	// inUV.x: 0 = left (tan(angleLeft))  -> 1 = right (tan(angleRight))
 	// inUV.y: 0 = top  (tan(angleUp))    -> 1 = bottom (tan(angleDown))
 	vec2 tan_xy = vec2(
-	        mix(pc.cur_tan_lr_tb.x, pc.cur_tan_lr_tb.y, inUV.x),
-	        mix(pc.cur_tan_lr_tb.z, pc.cur_tan_lr_tb.w, inUV.y));
+	        mix(eye.cur_tan_lr_tb.x, eye.cur_tan_lr_tb.y, inUV.x),
+	        mix(eye.cur_tan_lr_tb.z, eye.cur_tan_lr_tb.w, inUV.y));
 	vec4 cur_view_pos = vec4(tan_xy * d, -d, 1.0);
 
 	// Reproject into previous frame's Vulkan clip space
-	vec4 prev_clip = pc.prev_clip_from_cur_view * cur_view_pos;
+	vec4 prev_clip = eye.prev_clip_from_cur_view * cur_view_pos;
 	if (prev_clip.w <= 1e-4)
 	{
 		outMotionVector = vec4(0.0);
@@ -83,7 +98,7 @@ void main()
 
 	vec3 cur_ndc = vec3(inUV * 2.0 - 1.0, z_ndc_cur);
 	vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
-	vec3 mv = (cur_ndc - prev_ndc) * pc.mv_scale.xyz;
+	vec3 mv = (cur_ndc - prev_ndc) * ubo.mv_scale.xyz;
 
 	outMotionVector = vec4(mv, 0.0);
 }

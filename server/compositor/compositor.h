@@ -26,6 +26,7 @@
 
 #include "depth_capture.h"
 #include "driver/external_depth.h"
+#include "driver/spacewarp_app_delta.h"
 #include <condition_variable>
 #include <deque>
 #include "encoder/encoder_settings.h"
@@ -113,7 +114,7 @@ private:
 	};
 	mutable std::mutex depth_mutex;
 	std::shared_ptr<depth_capture> depth_cap;
-	std::optional<external_depth_receiver> external_depth;
+	std::shared_ptr<external_depth_receiver> external_depth;
 	external_depth_receiver::acquired_frame ext_depth_scratch;
 	depth_source_kind last_depth_source = depth_source_kind::none;
 
@@ -130,11 +131,32 @@ private:
 		int64_t app_display_time_ns;
 		uint64_t frame_id;
 		int64_t commit_ns;
+		std::array<XrPosef, 2> eye_pose{};
+		std::array<std::optional<XrPosef>, 2> hands{};
+		std::vector<to_headset::spacewarp_data_shard::overlay_t> overlays;
 	};
 	std::mutex ext_req_mutex;
 	std::condition_variable_any ext_req_cv;
 	std::deque<ext_depth_request> ext_requests;
 	external_depth_receiver::acquired_frame ext_pair_scratch;
+	spacewarp_app_delta_tracker ext_app_delta;
+	struct
+	{
+		uint32_t ok = 0;
+		uint32_t first = 0;
+		uint32_t no_pose = 0;
+		uint32_t mismatch = 0;
+		uint32_t teleport = 0;
+		uint32_t other_rej = 0;
+		float last_scale = 1.0f;
+		int64_t last_log_ns = 0;
+	} ext_delta_diag;
+	void submit_external_depth_locked(
+	        uint64_t frame_id,
+	        const std::array<XrPosef, 2> & eye_pose,
+	        const std::array<std::optional<XrPosef>, 2> & hands,
+	        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays,
+	        const external_depth_receiver::acquired_frame & frame);
 	std::jthread ext_depth_thread;
 	void ext_depth_work(std::stop_token stop);
 	uint64_t last_compositor_frame_id = 0;

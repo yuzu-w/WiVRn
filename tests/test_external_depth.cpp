@@ -78,6 +78,16 @@ void write_test_slot(
 	slot.hdr.far_z[0] = far_z;
 	slot.hdr.far_z[1] = far_z;
 	slot.hdr.payload_bytes = payload_bytes;
+	slot.hdr.reserved1 = 0;
+	std::memset(slot.hdr.view_matrix, 0, sizeof(slot.hdr.view_matrix));
+	slot.hdr.pose_flags = 0;
+	slot.hdr.ipd_world = 0.0f;
+	slot.hdr.detected_near_z[0] = 0.0f;
+	slot.hdr.detected_near_z[1] = 0.0f;
+	slot.hdr.detected_far_z[0] = 0.0f;
+	slot.hdr.detected_far_z[1] = 0.0f;
+	slot.hdr.reserved2[0] = 0;
+	slot.hdr.reserved2[1] = 0;
 
 	if (payload_bytes > 0 and payload_bytes <= sizeof(slot.pixels))
 	{
@@ -130,6 +140,7 @@ void test_mock_python_integration(const std::string & shm_path)
 		       "12",
 		       "--drop-every",
 		       "6",
+		       "--camera-pose",
 		       "--quiet",
 		       nullptr);
 		_exit(127);
@@ -164,6 +175,11 @@ void test_mock_python_integration(const std::string & shm_path)
 				assert(frame.precision_bits == 12);
 				assert(frame.pixels.size() == 128u * 128u * 2u);
 				assert((frame.flags & spacewarp_flag_external_src) != 0);
+				assert(frame.has_camera_pose);
+				assert(std::abs(frame.ipd_world - 0.064f) < 1e-5f);
+				assert(frame.has_detected_clip_z);
+				assert(std::abs(frame.detected_near_z[0] - 0.05f) < 1e-5f);
+				assert(std::abs(frame.detected_far_z[0] - 1000.0f) < 1e-3f);
 
 				// Verify Stage 2 codec roundtrip on mock producer output
 				uint32_t raw_bytes = 0;
@@ -578,6 +594,120 @@ void test_app_frame_pairing(const std::string & shm_path)
 	std::printf("  [PASS] application frame pairing: match by display time, out of order, repeat, wait, skipped, wrapped, torn\n");
 }
 
+void test_v2_camera_pose_and_clip_z(const std::string & shm_path)
+{
+	external_depth_receiver::config cfg{
+	        .shm_path = shm_path,
+	        .udp_port = 0,
+	        .max_frame_age = std::chrono::milliseconds(35),
+	        .timeout = std::chrono::milliseconds(150),
+	        .requested_width = 64,
+	        .requested_height = 64,
+	};
+	external_depth_receiver rx(cfg);
+	int pfd = -1;
+	external_depth_shm * shm = map_producer_shm(shm_path, pfd);
+	external_depth_receiver::acquired_frame out;
+	const int64_t now = os_monotonic_get_ns();
+
+	// Helper to write a valid slot plus v2 pose/clip fields while keeping state_seq odd during write
+	auto write_v2 = [&](uint64_t seq, uint32_t extra_flags, const float vm[2][12], uint32_t pflags, float ipd, float dnz, float dfz) {
+		const uint32_t s = static_cast<uint32_t>(seq % kNumSlots);
+		auto & slot = shm->slots[s];
+		const uint32_t old_seq = __atomic_load_n(&slot.hdr.state_seq, __ATOMIC_RELAXED);
+		const uint32_t seq_odd = (old_seq + 1u) | 1u;
+		__atomic_store_n(&slot.hdr.state_seq, seq_odd, __ATOMIC_RELAXED);
+		std::atomic_thread_fence(std::memory_order_acq_rel);
+
+		slot.hdr.flags = slot_flag_valid | extra_flags;
+		slot.hdr.frame_seq = seq;
+		slot.hdr.producer_timestamp_ns = now;
+		slot.hdr.echoed_server_frame = 1;
+		slot.hdr.width = 64;
+		slot.hdr.height = 64;
+		slot.hdr.depth_format = static_cast<uint8_t>(spacewarp_depth_format::d16_log_depth);
+		slot.hdr.precision_bits = 12;
+		slot.hdr.near_z[0] = slot.hdr.near_z[1] = 0.05f;
+		slot.hdr.far_z[0] = slot.hdr.far_z[1] = 1000.0f;
+		slot.hdr.payload_bytes = 64u * 64u * 2u * sizeof(uint16_t);
+		std::memcpy(slot.hdr.view_matrix, vm, sizeof(slot.hdr.view_matrix));
+		slot.hdr.pose_flags = pflags;
+		slot.hdr.ipd_world = ipd;
+		slot.hdr.detected_near_z[0] = slot.hdr.detected_near_z[1] = dnz;
+		slot.hdr.detected_far_z[0] = slot.hdr.detected_far_z[1] = dfz;
+		std::fill_n(slot.pixels, 64u * 64u * 2u, uint16_t(777));
+
+		__atomic_store_n(&slot.hdr.state_seq, seq_odd + 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&shm->producer.producer_magic, kShmMagic, __ATOMIC_RELAXED);
+		__atomic_store_n(&shm->producer.producer_version, kShmVersion, __ATOMIC_RELAXED);
+		__atomic_store_n(&shm->producer.producer_pid, static_cast<uint64_t>(getpid()), __ATOMIC_RELAXED);
+		__atomic_store_n(&shm->producer.latest_frame_seq, seq, __ATOMIC_RELEASE);
+	};
+
+	const float vm_ok[2][12] = {
+	        {1, 0, 0, 0.032f, 0, 1, 0, -1.6f, 0, 0, -1, 0.5f},
+	        {1, 0, 0, -0.032f, 0, 1, 0, -1.6f, 0, 0, -1, 0.5f},
+	};
+	write_v2(1,
+	         slot_flag_camera_pose | slot_flag_detected_clip_z,
+	         vm_ok,
+	         pose_flag_verified_by_vp | pose_flag_left_handed_world,
+	         0.064f,
+	         0.015f,
+	         500.0f);
+	assert(rx.try_acquire_frame(now, 1, out) == external_depth_receiver::acquire_status::ok);
+	assert(out.has_camera_pose);
+	assert(out.pose_flags == (pose_flag_verified_by_vp | pose_flag_left_handed_world));
+	assert(std::abs(out.ipd_world - 0.064f) < 1e-6f);
+	assert(std::abs(out.view_matrix[0][3] - 0.032f) < 1e-6f);
+	assert(std::abs(out.view_matrix[1][10] - (-1.0f)) < 1e-6f);
+	assert(out.has_detected_clip_z);
+	assert(std::abs(out.detected_near_z[0] - 0.015f) < 1e-6f);
+	assert(std::abs(out.detected_far_z[1] - 500.0f) < 1e-4f);
+
+	// NaN in camera pose must drop pose without rejecting the depth pixels
+	float vm_nan[2][12];
+	std::memcpy(vm_nan, vm_ok, sizeof(vm_nan));
+	vm_nan[1][7] = std::numeric_limits<float>::quiet_NaN();
+	write_v2(2, slot_flag_camera_pose | slot_flag_detected_clip_z, vm_nan, pose_flag_left_handed_world, 0.064f, 0.05f, 0.01f);
+	assert(rx.try_acquire_frame(now, 1, out) == external_depth_receiver::acquire_status::ok);
+	assert(out.pixels[0] == 777);
+	assert(not out.has_camera_pose);
+	assert(not out.has_detected_clip_z);
+
+	// Infinite Far: detected_far_z == 0 is valid when slot_flag_infinite_far is set
+	write_v2(3,
+	         slot_flag_camera_pose | slot_flag_detected_clip_z | slot_flag_infinite_far,
+	         vm_ok,
+	         pose_flag_verified_by_vp | pose_flag_left_handed_world,
+	         0.064f,
+	         0.02f,
+	         0.0f);
+	assert(rx.try_acquire_frame(now, 1, out) == external_depth_receiver::acquire_status::ok);
+	assert((out.flags & spacewarp_flag_infinite_far) != 0);
+	assert(out.has_camera_pose);
+	assert(out.has_detected_clip_z);
+	assert(std::abs(out.detected_near_z[0] - 0.02f) < 1e-6f);
+	assert(out.detected_far_z[0] == 0.0f);
+	assert(out.detected_far_z[1] == 0.0f);
+
+	// Without slot_flag_infinite_far, detected_far_z == 0 must be rejected without dropping depth pixels
+	write_v2(4,
+	         slot_flag_detected_clip_z,
+	         vm_ok,
+	         0,
+	         0.064f,
+	         0.02f,
+	         0.0f);
+	assert(rx.try_acquire_frame(now, 1, out) == external_depth_receiver::acquire_status::ok);
+	assert(out.pixels[0] == 777);
+	assert(not out.has_detected_clip_z);
+
+	munmap(shm, sizeof(external_depth_shm));
+	close(pfd);
+	std::printf("  [PASS] WVD1 v2 192B slot header: camera pose, detected clip Z, infinite far, and NaN pose fallback\n");
+}
+
 int main()
 {
 	const std::string base = "/tmp/wivrn_ext_depth_ut_" + std::to_string(getpid());
@@ -587,6 +717,7 @@ int main()
 	const std::string p4 = base + "_wait_udp.shm";
 	const std::string p5 = base + "_wait_shm.shm";
 	const std::string p6 = base + "_app_pair.shm";
+	const std::string p7 = base + "_v2_pose.shm";
 
 	auto cleanup = [&]() {
 		unlink(p1.c_str());
@@ -595,6 +726,7 @@ int main()
 		unlink(p4.c_str());
 		unlink(p5.c_str());
 		unlink(p6.c_str());
+		unlink(p7.c_str());
 	};
 	cleanup();
 
@@ -604,6 +736,7 @@ int main()
 	test_concurrent_seqlock_stress(p3);
 	test_wait_and_try_acquire(p4, p5);
 	test_app_frame_pairing(p6);
+	test_v2_camera_pose_and_clip_z(p7);
 	cleanup();
 
 	std::printf("ALL external_depth IPC unit & integration tests PASSED!\n");

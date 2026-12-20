@@ -60,6 +60,8 @@ public:
 	xrt_result_t update_inputs();
 
 	xrt_result_t get_tracked_pose(xrt_input_name name, int64_t at_timestamp_ns, xrt_space_relation * out_relation);
+	// Read-only grip pose query (falls back to palm) for SpaceWarp without recording a tracking request
+	std::optional<XrPosef> peek_grip_pose(int64_t at_timestamp_ns);
 	xrt_result_t get_hand_tracking(xrt_input_name name, int64_t desired_timestamp_ns, xrt_hand_joint_set * out_value, int64_t * out_timestamp_ns);
 	xrt_result_t get_battery_status(bool * out_present,
 	                                bool * out_charging,

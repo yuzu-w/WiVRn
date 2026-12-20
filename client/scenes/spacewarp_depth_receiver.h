@@ -51,6 +51,15 @@ struct decoded_depth_frame
 	// true: pixels holds a decoded depth map; false: discontinuity-only marker
 	bool valid = false;
 
+	// Optional 6DoF app_space_delta_pose relative to app_delta->prev_frame_idx
+	std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta;
+
+	// Left (0) and right (1) controller grip poses in OpenXR world space at this frame's display time
+	std::array<std::optional<XrPosef>, 2> hands{};
+
+	// Active quad/cylinder overlays composited on top of the projection layer (submission order)
+	std::vector<to_headset::spacewarp_data_shard::overlay_t> overlays;
+
 	// Planar stereo full-range 16-bit codes ready for a VK_FORMAT_R16_* 2-layer upload:
 	// Eye 0 [0, W*H), Eye 1 [W*H, 2*W*H)
 	std::vector<uint16_t> pixels;

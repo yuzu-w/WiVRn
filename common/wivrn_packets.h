@@ -915,12 +915,17 @@ using spacewarp_flags = wivrn::spacewarp_flags;
 class spacewarp_data_shard
 {
 public:
-	// Worst case UDP datagram (shard 0):
-	// 8 (AES IV) + 1 (variant) + 8 + 2 + 2 (frame/shard/total) + 1 (optional) + 28 (header_t)
-	// + 2 (span size) + 1360 (payload) = 1412 bytes
-	inline static constexpr size_t max_payload_size = 1360;
-	// Safety cap on compressed frame size (~348 KB)
+	// Nominal per-shard payload budget on UDP (shards 1..N-1 have no header:
+	// 8 IV + 1 variant + 8 frame + 2 shard + 2 total + 1 opt + 2 span + 1320 = 1344 <= 1412).
+	// Shard 0 carries header_t (whose size varies with optional app_delta, hand poses, and
+	// overlays); spacewarp_emit_shards() shrinks shard 0's payload slice so the encrypted
+	// UDP datagram stays <= max_udp_datagram_size (1412 bytes).
+	inline static constexpr size_t max_udp_datagram_size = 1412;
+	inline static constexpr size_t max_payload_size = 1312;
+	// Safety cap on compressed frame size (~338 KB)
 	inline static constexpr uint16_t max_shards = 256;
+	// Cap on overlay layers carried in shard 0 header (16 * 42 B = 672 B, leaving > 580 B payload in shard 0)
+	inline static constexpr size_t max_overlays = 16;
 
 	// Matches video_stream_data_shard::frame_idx
 	uint64_t frame_idx;
@@ -928,6 +933,36 @@ public:
 	uint16_t shard_idx;
 	// Total number of shards for this frame, 1 <= total_shards <= max_shards
 	uint16_t total_shards;
+
+	struct app_delta_t
+	{
+		// app_space_delta_pose is relative to this frame_idx; only usable when it matches the
+		// previous frame in the headset's SpaceWarp history.
+		uint64_t prev_frame_idx;
+		XrPosef pose;
+	};
+
+	// OpenXR quad/cylinder overlay composited on top of the projection layer (e.g. WayVR panels).
+	// Used by the client SpaceWarp pass to rasterize exact overlay depth & head-only/overlay motion
+	// vectors so stationary overlays do not ghost during application locomotion/rotation.
+	struct overlay_t
+	{
+		enum class kind_t : uint8_t
+		{
+			quad = 0,
+			cylinder = 1,
+		};
+		static constexpr uint8_t flag_view_space = 1 << 0;
+		static constexpr uint8_t flag_eye_left = 1 << 1;
+		static constexpr uint8_t flag_eye_right = 1 << 2;
+
+		kind_t kind;
+		uint8_t flags;
+		XrPosef pose;
+		// quad: {width, height, 0}
+		// cylinder: {radius, central_angle, aspect_ratio}
+		std::array<float, 3> params;
+	};
 
 	// Present on shard_idx == 0 only
 	struct header_t
@@ -941,6 +976,11 @@ public:
 		spacewarp_compression compression;   // Compression backend
 		uint8_t precision_bits;              // Quantization bits per sample (10..16)
 		uint8_t flags;                       // Bitmask of spacewarp_flags
+		std::optional<app_delta_t> app_delta;
+		// Left (0) and right (1) controller grip poses in OpenXR world space at this frame's display time
+		std::array<std::optional<XrPosef>, 2> hands;
+		// Active quad/cylinder overlays in compositor submission order (<= max_overlays)
+		std::vector<overlay_t> overlays;
 	};
 	std::optional<header_t> header;
 

@@ -16,108 +16,163 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Stage 2 real-depth XR_FB_space_warp fragment shader.
-// Used with the Stage 1 vertex shader (spacewarp.vert), which must be given
-// pc.mv_scale.w == 0.0 so the fullscreen triangle is never depth-clipped before
-// gl_FragDepth is written here.
+// Stage 2 multiview real-depth XR_FB_space_warp fragment shader.
+// Includes precomputed depth decoding, optional controller-pose 3D depth-gated hand
+// motion vectors, and Stage 4b.2 residual optical flow.
+// Never executed on frame_skip frames (stream_spacewarp uses pipeline_const instead).
 #version 450
+#extension GL_EXT_multiview : require
 
-layout(push_constant) uniform pc_t
+struct eye_params_t
 {
 	mat4 prev_clip_from_cur_view;
 	vec4 cur_tan_lr_tb; // (tan(L), tan(R), tan(U), tan(D))
 	// Real-depth modes: (out_near_z, out_far_z, enc_near_z, enc_far_z)
-	//  out_*: planes of the OpenXR depth swapchain / XrCompositionLayerSpaceWarpInfoFB
-	//  enc_*: planes the server used to quantize the depth map
 	vec4 depth_params;
-	vec4 mv_scale;      // (scale_x, scale_y, scale_z, 0.0)
-	uint packed;         // view_index | depth_mode << 8 | flags << 16
-	                     //   view_index: array layer of depth_rx / residual
-	                     //   depth_mode: 1 = d16_log_depth, 2 = d16_unorm_standard
-	                     //   flags: bit 0 = frame_skip
-	uint min_depth_bits; // float: real depth closer than this (m) is treated as this far
-	uint residual_scale; // packHalf2x16: NDC per residual SNORM unit (x, y), 0 = no residual
-	uint luma_size;      // residual luma image width | height << 16
-} pc;
+	// Precomputed constants:
+	//   x = log2(enc_far_z / enc_near_z) / 65535.0
+	//   y = out_far_z / (out_far_z - out_near_z)
+	//   z = (out_far_z * out_near_z) / (out_far_z - out_near_z)
+	//   w = max(out_near_z, min_depth_m)
+	vec4 depth_precomp;
+	// Per-hand 2D UV AABB [u_min, v_min, u_max, v_max]; invalid hand has (2, 2, -1, -1)
+	vec4 hand_uv_aabb[2];
+	// Current eye view space -> hand grip local space
+	mat4 cur_hand_from_cur_view[2];
+	// Current eye view space -> prev frame Vulkan clip space via hand rigid motion
+	mat4 prev_clip_from_cur_view_hand[2];
+};
+
+layout(std140, set = 0, binding = 0) uniform frame_ubo_t
+{
+	eye_params_t eyes[2];
+	vec4 mv_scale;             // (scale_x, scale_y, scale_z, 0.0)
+	vec4 tex_params;           // (depth_w, depth_h, res_uv_scale_x, res_uv_scale_y)
+	vec4 residual_and_hand_xy; // (res_scale_x, res_scale_y, hand_center_x, hand_center_y)
+	vec4 hand_inv_r2_and_cz;   // (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
+	uvec4 control;             // (depth_mode, flags, hand_mask, reserved)
+} ubo;
 
 // 2 layers (eye 0, eye 1) of full-range 16-bit codes (VK_FORMAT_R16_UINT), nearest only
-layout(set = 0, binding = 0) uniform usampler2DArray depth_rx;
+layout(set = 0, binding = 1) uniform usampler2DArray depth_rx;
 
 // Stage 4b.2 residual (non camera) motion, R8G8_SNORM, one texel per 8x8 luma block, bilinear
-layout(set = 0, binding = 1) uniform sampler2DArray residual;
+layout(set = 0, binding = 2) uniform sampler2DArray residual;
 
 layout(location = 0) in vec2 inUV;
 layout(location = 0) out vec4 outMotionVector;
 
 void main()
 {
-	const uint view_index = pc.packed & 0xffu;
-	const uint depth_mode = (pc.packed >> 8) & 0xffu;
-	const uint flags = (pc.packed >> 16) & 0xffu;
+	const int view_index = gl_ViewIndex;
+	const eye_params_t eye = ubo.eyes[view_index];
+	const uint depth_mode = ubo.control.x;
 
 	// Nearest texel, never filter depth
-	ivec2 size = textureSize(depth_rx, 0).xy;
-	ivec2 texel = clamp(ivec2(inUV * vec2(size)), ivec2(0), size - 1);
-	float raw = float(texelFetch(depth_rx, ivec3(texel, int(view_index)), 0).r) * (1.0 / 65535.0);
-
-	float out_zn = pc.depth_params.x;
-	float out_zf = pc.depth_params.y;
-	float enc_zn = pc.depth_params.z;
-	float enc_zf = pc.depth_params.w;
+	const vec2 depth_sz = ubo.tex_params.xy;
+	const ivec2 max_coord = ivec2(depth_sz) - ivec2(1);
+	const ivec2 texel = clamp(ivec2(inUV * depth_sz), ivec2(0), max_coord);
+	const float code = float(texelFetch(depth_rx, ivec3(texel, view_index), 0).r);
 
 	// Positive linear view-space depth in meters
 	float d;
 	if (depth_mode == 1u)
 	{
-		// d16_log_depth: u = log2(z / zn) / log2(zf / zn)
-		d = enc_zn * exp2(raw * log2(enc_zf / enc_zn));
+		// d16_log_depth: d = enc_zn * 2^(code * log2(enc_zf / enc_zn) / 65535)
+		d = eye.depth_params.z * exp2(code * eye.depth_precomp.x);
 	}
 	else
 	{
 		// d16_unorm_standard: forward Standard-Z in [0, 1] (0 = near, 1 = far)
+		const float enc_zn = eye.depth_params.z;
+		const float enc_zf = eye.depth_params.w;
+		const float raw = code * (1.0 / 65535.0);
 		d = (enc_zn * enc_zf) / max(enc_zf - raw * (enc_zf - enc_zn), 1e-6);
 	}
-	// Pixels a few cm from the eye get huge motion vectors from any head
-	// motion and end up on the swapchain near plane; the runtime's ASW then
-	// shows black there. Treat them as if they were at least min_depth away.
-	d = clamp(d, max(out_zn, uintBitsToFloat(pc.min_depth_bits)), out_zf);
 
-	// Standard-Z depth for the swapchain planes
-	float z_ndc_cur = clamp((out_zf * (d - out_zn)) / (d * (out_zf - out_zn)), 0.0, 1.0);
+	// Clamp close pixels away from the swapchain near plane so ASW never shows black
+	d = clamp(d, eye.depth_precomp.w, eye.depth_params.y);
+
+	// Standard-Z depth for the swapchain planes: (zf * (d - zn)) / (d * (zf - zn)) = a - b / d
+	const float z_ndc_cur = clamp(eye.depth_precomp.y - eye.depth_precomp.z / d, 0.0, 1.0);
 	gl_FragDepth = z_ndc_cur;
 
-	if ((flags & 1u) != 0u)
-	{
-		outMotionVector = vec4(0.0);
-		return;
-	}
+	// Reconstruct current eye-space position (right-handed, -Z forward)
+	const vec2 tan_xy = vec2(
+	        mix(eye.cur_tan_lr_tb.x, eye.cur_tan_lr_tb.y, inUV.x),
+	        mix(eye.cur_tan_lr_tb.z, eye.cur_tan_lr_tb.w, inUV.y));
+	const vec4 cur_view_pos = vec4(tan_xy * d, -d, 1.0);
 
-	// Same reprojection as the Stage 1 constant-depth shader
-	vec2 tan_xy = vec2(
-	        mix(pc.cur_tan_lr_tb.x, pc.cur_tan_lr_tb.y, inUV.x),
-	        mix(pc.cur_tan_lr_tb.z, pc.cur_tan_lr_tb.w, inUV.y));
-	vec4 cur_view_pos = vec4(tan_xy * d, -d, 1.0);
-
-	vec4 prev_clip = pc.prev_clip_from_cur_view * cur_view_pos;
+	const vec4 prev_clip = eye.prev_clip_from_cur_view * cur_view_pos;
 	if (prev_clip.w <= 1e-4)
 	{
 		outMotionVector = vec4(0.0);
 		return;
 	}
 
-	vec3 cur_ndc = vec3(inUV * 2.0 - 1.0, z_ndc_cur);
-	vec3 prev_ndc = prev_clip.xyz / prev_clip.w;
-	vec3 mv = cur_ndc - prev_ndc;
+	const vec3 cur_ndc = vec3(inUV * 2.0 - 1.0, z_ndc_cur);
+	vec3 mv = cur_ndc - (prev_clip.xyz / prev_clip.w);
 
-	// Residual cell (x, y) is centered on luma pixel (8x + 4, 8y + 4)
-	const vec2 residual_scale = unpackHalf2x16(pc.residual_scale);
-	if (residual_scale != vec2(0.0))
+	// Controller-pose-driven 3D depth-gated hand motion vectors.
+	// Fast coherent 2D UV AABB early-out skips >90% of pixels.
+	float hand_w = 0.0;
+	if (ubo.control.z != 0u)
 	{
-		const vec2 luma = vec2(float(pc.luma_size & 0xffffu), float(pc.luma_size >> 16));
-		const vec2 grid = vec2(textureSize(residual, 0).xy);
-		const vec2 tc = inUV * luma / (8.0 * grid);
-		mv.xy += texture(residual, vec3(tc, float(view_index))).xy * residual_scale;
+		const bool in_h0 = ((ubo.control.z & 1u) != 0u) &&
+		                   all(greaterThanEqual(inUV, eye.hand_uv_aabb[0].xy)) &&
+		                   all(lessThanEqual(inUV, eye.hand_uv_aabb[0].zw));
+		const bool in_h1 = ((ubo.control.z & 2u) != 0u) &&
+		                   all(greaterThanEqual(inUV, eye.hand_uv_aabb[1].xy)) &&
+		                   all(lessThanEqual(inUV, eye.hand_uv_aabb[1].zw));
+		if (in_h0 || in_h1)
+		{
+			const vec3 inv_r2 = ubo.hand_inv_r2_and_cz.xyz;
+			const vec3 h_center = vec3(ubo.residual_and_hand_xy.zw, ubo.hand_inv_r2_and_cz.w);
+			float best_d2 = 1.0;
+			int best_h = -1;
+
+			if (in_h0)
+			{
+				const vec3 p_h = (eye.cur_hand_from_cur_view[0] * cur_view_pos).xyz - h_center;
+				const float d2 = dot(p_h * p_h, inv_r2);
+				if (d2 < best_d2)
+				{
+					best_d2 = d2;
+					best_h = 0;
+				}
+			}
+			if (in_h1)
+			{
+				const vec3 p_h = (eye.cur_hand_from_cur_view[1] * cur_view_pos).xyz - h_center;
+				const float d2 = dot(p_h * p_h, inv_r2);
+				if (d2 < best_d2)
+				{
+					best_d2 = d2;
+					best_h = 1;
+				}
+			}
+
+			if (best_h >= 0)
+			{
+				const vec4 prev_clip_h = eye.prev_clip_from_cur_view_hand[best_h] * cur_view_pos;
+				if (prev_clip_h.w > 1e-4)
+				{
+					// Core r <= 0.75 (d2 <= 0.5625) gets full rigid controller MV; smooth transition at wrist/rim
+					hand_w = smoothstep(1.0, 0.5625, best_d2);
+					const vec3 mv_hand = cur_ndc - (prev_clip_h.xyz / prev_clip_h.w);
+					mv = mix(mv, mv_hand, hand_w);
+				}
+			}
+		}
 	}
 
-	outMotionVector = vec4(mv * pc.mv_scale.xyz, 0.0);
+	// Stage 4b.2 residual motion (attenuated where analytic hand MV is applied)
+	const vec2 residual_scale = ubo.residual_and_hand_xy.xy;
+	if (residual_scale != vec2(0.0))
+	{
+		const vec2 tc = inUV * ubo.tex_params.zw;
+		mv.xy += texture(residual, vec3(tc, float(view_index))).xy * residual_scale * (1.0 - hand_w);
+	}
+
+	outMotionVector = vec4(mv * ubo.mv_scale.xyz, 0.0);
 }

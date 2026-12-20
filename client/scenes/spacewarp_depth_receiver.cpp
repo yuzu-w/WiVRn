@@ -114,6 +114,60 @@ spacewarp_depth_receiver::header_kind spacewarp_depth_receiver::classify_header(
 	if (not spacewarp_compression_supported(h.compression))
 		return header_kind::invalid;
 
+	auto is_pose_valid = [](const XrPosef & p) {
+		if (not std::isfinite(p.orientation.x) or
+		    not std::isfinite(p.orientation.y) or
+		    not std::isfinite(p.orientation.z) or
+		    not std::isfinite(p.orientation.w) or
+		    not std::isfinite(p.position.x) or
+		    not std::isfinite(p.position.y) or
+		    not std::isfinite(p.position.z))
+			return false;
+		const float q_len2 =
+		        p.orientation.x * p.orientation.x +
+		        p.orientation.y * p.orientation.y +
+		        p.orientation.z * p.orientation.z +
+		        p.orientation.w * p.orientation.w;
+		return q_len2 >= 0.25f and q_len2 <= 4.0f;
+	};
+
+	if (h.app_delta)
+	{
+		const auto & d = *h.app_delta;
+		if (d.prev_frame_idx == shard0.frame_idx or not is_pose_valid(d.pose))
+			return header_kind::invalid;
+	}
+
+	for (const auto & hand: h.hands)
+	{
+		if (hand and not is_pose_valid(*hand))
+			return header_kind::invalid;
+	}
+
+	if (h.overlays.size() > shard_t::max_overlays)
+		return header_kind::invalid;
+
+	for (const auto & o: h.overlays)
+	{
+		if (not is_pose_valid(o.pose))
+			return header_kind::invalid;
+		if (not std::isfinite(o.params[0]) or not std::isfinite(o.params[1]) or not std::isfinite(o.params[2]))
+			return header_kind::invalid;
+		switch (o.kind)
+		{
+			case shard_t::overlay_t::kind_t::quad:
+				if (o.params[0] <= 0.0f or o.params[1] <= 0.0f)
+					return header_kind::invalid;
+				break;
+			case shard_t::overlay_t::kind_t::cylinder:
+				if (o.params[0] <= 0.0f or o.params[1] <= 0.0f or o.params[1] > 2.0f * 3.14159265f + 1e-3f or o.params[2] <= 0.0f)
+					return header_kind::invalid;
+				break;
+			default:
+				return header_kind::invalid;
+		}
+	}
+
 	return header_kind::normal;
 }
 
@@ -280,6 +334,9 @@ void spacewarp_depth_receiver::push_shard(shard_t && shard)
 					marker->precision_bits = h.precision_bits;
 					marker->flags = h.flags;
 					marker->valid = false;
+					marker->app_delta.reset();
+					marker->hands = {};
+					marker->overlays.clear();
 					mark_finished(frame_idx);
 					clear_slot(*slot);
 					break;
@@ -449,6 +506,9 @@ void spacewarp_depth_receiver::decode(decode_job & job)
 	frame->precision_bits = h.precision_bits;
 	frame->flags = h.flags;
 	frame->valid = true;
+	frame->app_delta = h.app_delta;
+	frame->hands = h.hands;
+	frame->overlays = h.overlays;
 
 	bump(counters.frames_decoded);
 	if (decode_elapsed_ns > 0)

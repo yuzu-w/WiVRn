@@ -78,6 +78,7 @@ private:
 
 	// for frames inside accumulator images
 	std::mutex frames_mutex;
+	std::optional<uint64_t> last_displayed_frame_index;
 	std::array<std::shared_ptr<wivrn::shard_accumulator::blit_handle>, decoder_count> common_frame(XrTime display_time);
 
 	std::unique_ptr<wivrn_session> network_session;
@@ -132,7 +133,9 @@ private:
 	std::optional<stream_defoveator> defoveator;
 	std::optional<stream_spacewarp> spacewarp;
 	bool spacewarp_init_failed = false;
+	bool spacewarp_gpu_boost_active = false;
 	std::atomic<bool> spacewarp_discontinuity = false;
+	void update_spacewarp_gpu_boost(bool enable);
 
 	// Stage 2 real depth: created in create() when info.space_warp is advertised, before the
 	// network thread starts, destroyed after it is joined (~stream). Fed from the network thread.
@@ -151,6 +154,26 @@ private:
 		uint32_t flow_missing = 0;  // real depth but no residual for this frame (none sent, late or lost)
 		uint32_t flow_mismatch = 0; // residual relative to another previous frame
 		uint32_t flow_off = 0;      // debug.wivrn.spacewarp_residual = 0
+		// 6DoF app_space_delta_pose
+		uint32_t delta_used = 0;
+		uint32_t delta_none = 0;
+		uint32_t delta_mismatch = 0;
+		uint32_t delta_rejected = 0;
+		uint32_t delta_off = 0;
+		// Frame skip breakdown
+		uint32_t skip_repeated = 0;
+		uint32_t skip_idx_gap = 0;
+		uint32_t skip_dt_jump = 0;
+		uint32_t skip_pose_jump = 0;
+		uint32_t skip_disc = 0;
+		uint32_t skip_other = 0;
+		// Overlay & controller hand activity
+		uint32_t overlay_frames = 0;
+		uint32_t hand_frames = 0;
+		// GPU time breakdown (defoveator vs SpaceWarp)
+		uint32_t gpu_samples = 0;
+		float defov_ms_sum = 0.0f;
+		float sw_ms_sum = 0.0f;
 		XrTime last_log = 0;
 	} spacewarp_depth_stats;
 
@@ -352,6 +375,7 @@ private:
 
 	struct gpu_timestamps
 	{
+		float defoveate_time = 0;
 		float gpu_time = 0;
 	};
 	// Last successfully read timestamps, kept when the query is not ready
