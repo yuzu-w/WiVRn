@@ -72,6 +72,17 @@ struct configuration
 		int port = 9021;
 		std::chrono::milliseconds timeout{200};
 	} external_gaze;
+
+	// Stereo depth frames received via lock-free shared-memory ring (+ optional loopback UDP ping)
+	// from an external producer (e.g. patched DXVK for VRChat).
+	struct
+	{
+		bool enabled = false;
+		std::string shm_path = "/dev/shm/wivrn_ext_depth";
+		int udp_port = 9022;
+		std::chrono::milliseconds max_frame_age{35};
+		std::chrono::milliseconds timeout{200};
+	} external_depth;
 	service_publication publication = service_publication::avahi;
 
 	// monostate: default value, string: user defined, nullptr: disabled

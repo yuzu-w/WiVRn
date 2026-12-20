@@ -24,10 +24,16 @@
 #include "util/comp_base.h"
 #include "util/u_logging.h"
 
+#include "depth_capture.h"
+#include "driver/external_depth.h"
+#include <condition_variable>
+#include <deque>
 #include "encoder/encoder_settings.h"
 #include "foveation.h"
 #include "layer_squasher.h"
 #include "pacer.h"
+#include "flow_sender.h"
+#include "residual_flow.h"
 #include "utils/wivrn_vk_bundle.h"
 
 #include "main/comp_compositor.h"
@@ -35,6 +41,8 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <thread>
 
 namespace wivrn
@@ -96,6 +104,49 @@ private:
 
 	layer_squasher squasher;
 	wivrn::foveation foveation;
+
+	enum class depth_source_kind : uint8_t
+	{
+		none,
+		native_openxr,
+		external_ipc,
+	};
+	mutable std::mutex depth_mutex;
+	std::shared_ptr<depth_capture> depth_cap;
+	std::optional<external_depth_receiver> external_depth;
+	external_depth_receiver::acquired_frame ext_depth_scratch;
+	depth_source_kind last_depth_source = depth_source_kind::none;
+
+	// External depth paired by application frame: Monado reports the predicted display time of
+	// each application frame (published to the producer, which echoes it), layer_commit queues
+	// the frame and ext_depth_work submits the depth with that time when it lands.
+	std::mutex app_frame_mutex; // guards app_frame_target, taken in Monado's xrWaitFrame path
+	external_depth_receiver * app_frame_target = nullptr;
+	static void on_app_frame_predicted(void * self, int64_t frame_id, int64_t predicted_display_time_ns);
+	void set_app_frame_target(); // with depth_mutex held, after external_depth changed
+	void clear_app_frame_target();
+	struct ext_depth_request
+	{
+		int64_t app_display_time_ns;
+		uint64_t frame_id;
+		int64_t commit_ns;
+	};
+	std::mutex ext_req_mutex;
+	std::condition_variable_any ext_req_cv;
+	std::deque<ext_depth_request> ext_requests;
+	external_depth_receiver::acquired_frame ext_pair_scratch;
+	std::jthread ext_depth_thread;
+	void ext_depth_work(std::stop_token stop);
+	uint64_t last_compositor_frame_id = 0;
+	bool force_depth_capture = false;
+
+	// Stage 4b.1: FFX optical flow on the eye images (WIVRN_RESIDUAL_FLOW=1: when fps_divider > 1, 2: always)
+	std::unique_ptr<residual_flow> flow;
+	bool flow_failed = false;
+	bool flow_last_fast_path = false;
+	// Stage 4b.2: residual motion sent to the headset; outlives depth_cap (its sink taps the depth)
+	std::shared_ptr<flow_sender> flow_tx;
+	depth_sink_fn wrap_depth_sink(depth_sink_fn sink);
 
 	std::array<std::unique_ptr<video_encoder>, 3> encoders;
 
@@ -191,6 +242,23 @@ public:
 	void update_foveation(const from_headset::foveation &);
 	void update_eye_positions(const from_headset::tracking &);
 	void set_external_gaze(const xrt_quat &);
+
+	// Configures/enables SpaceWarp depth capture & optional Stage 3 external depth IPC sidecar.
+	void configure_spacewarp_depth(uint16_t width, uint16_t height, depth_sink_fn sink = {});
+	void set_depth_sink(depth_sink_fn sink);
+	// Stops SpaceWarp depth capture and joins its sender thread (outside depth_mutex).
+	// When WIVRN_FORCE_DEPTH_CAPTURE=1 the capture is kept for profiling and only the sink is cleared,
+	// unless even_if_forced is set (session teardown).
+	void disable_spacewarp_depth(bool even_if_forced = false);
+	bool depth_capture_forced() const
+	{
+		return force_depth_capture;
+	}
+	bool has_depth_capture() const
+	{
+		std::lock_guard lock(depth_mutex);
+		return depth_cap != nullptr;
+	}
 
 	void resume();
 

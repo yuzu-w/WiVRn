@@ -52,7 +52,7 @@ set(XRT_FEATURE_OPENXR_INTERACTION_VIVE_FOCUS3   ON)
 set(XRT_FEATURE_OPENXR_INTERACTION_TOUCH_PRO     ON)
 set(XRT_FEATURE_OPENXR_INTERACTION_TOUCH_PLUS    ON)
 set(XRT_FEATURE_OPENXR_LAYER_COLOR_SCALE_BIAS    ON)
-set(XRT_FEATURE_OPENXR_LAYER_DEPTH              OFF)
+set(XRT_FEATURE_OPENXR_LAYER_DEPTH              ON)
 set(XRT_FEATURE_OPENXR_VARJO_QUAD_VIEWS         OFF)
 set(XRT_FEATURE_OPENXR_SPACE_UNBOUNDED          OFF)
 
@@ -111,6 +111,10 @@ if (WIVRN_BUILD_SERVER)
 			audio/audio_setup.cpp
 
 			compositor/compositor.cpp
+			compositor/depth_capture.cpp
+			compositor/residual_flow.cpp
+			compositor/flow_residual.cpp
+			compositor/flow_sender.cpp
 			compositor/layer_squasher.cpp
 			compositor/foveation.cpp
 			compositor/pacer.cpp
@@ -123,6 +127,7 @@ if (WIVRN_BUILD_SERVER)
 			driver/app_pacer.cpp
 			driver/clock_offset.cpp
 			driver/configuration.cpp
+			driver/external_depth.cpp
 			driver/external_gaze.cpp
 			driver/hand_joints_list.cpp
 			driver/pose_list.cpp
@@ -278,9 +283,33 @@ if (WIVRN_BUILD_SERVER)
 		SHADERS
 			"${_monado_src}/src/xrt/auxiliary/render/shaders/layer.comp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/foveation.comp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/depth_downsample.comp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/flow_luma.comp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/flow_structure.comp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/ffx/ffx_opticalflow_compute_luminance_pyramid_pass.hlsl"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/ffx/ffx_opticalflow_generate_scd_histogram_pass.hlsl"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/ffx/ffx_opticalflow_compute_scd_divergence_pass.hlsl"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/ffx/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.hlsl"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/ffx/ffx_opticalflow_filter_optical_flow_pass_v5.hlsl"
+			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/ffx/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.hlsl"
 		)
 
 	target_compile_definitions(wivrn-server PRIVATE JSON_DIAGNOSTICS=1)
+
+	if (WIVRN_BUILD_TEST)
+		# Stage 4b.1 offline GPU test of the FFX optical flow port
+		add_executable(test_residual_flow
+			${CMAKE_SOURCE_DIR}/tests/test_residual_flow.cpp
+			compositor/residual_flow.cpp
+			compositor/flow_residual.cpp
+			utils/wivrn_vk_bundle.cpp
+			${CMAKE_CURRENT_BINARY_DIR}/wivrn-server_shaders.cpp
+		)
+		target_include_directories(test_residual_flow PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+		target_compile_definitions(test_residual_flow PRIVATE VULKAN_HPP_NO_CONSTRUCTORS VULKAN_HPP_NO_STRUCT_CONSTRUCTORS)
+		target_link_libraries(test_residual_flow PRIVATE aux_util aux_vk xrt-interfaces wivrn-common wivrn-common-server)
+		add_dependencies(test_residual_flow wivrn-server)
+	endif()
 
 	configure_file(dist/wivrn.service.in wivrn.service)
 	install(FILES ${CMAKE_CURRENT_BINARY_DIR}/wivrn.service

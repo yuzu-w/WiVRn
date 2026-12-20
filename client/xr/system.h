@@ -64,6 +64,10 @@ class system
 	bool hand_tracking_supported_ = false;
 	bool hand_mesh_fb_supported_ = false;
 	bool keyboard_tracking_supported_ = false;
+	bool space_warp_supported_ = false;
+	XrSystemSpaceWarpPropertiesFB space_warp_properties_{
+	        .type = XR_TYPE_SYSTEM_SPACE_WARP_PROPERTIES_FB,
+	};
 	passthrough_type passthrough;
 	body_tracker_type body_tracker;
 	face_tracker_type face_tracker;
@@ -96,10 +100,13 @@ public:
 	XrSystemPropertiesBodyTrackingFullBodyMETA meta_body_tracking_properties() const;
 	XrSystemBodyTrackingPropertiesBD bd_body_tracking_properties() const;
 	XrSystemBoundaryVisibilityPropertiesMETA boundary_visibility_properties() const;
+	XrSystemSpaceWarpPropertiesFB space_warp_properties() const;
 
 	bool hand_tracking_supported() const;
 	bool hand_mesh_fb_supported() const;
 	bool keyboard_tracking_supported() const;
+	bool space_warp_supported() const;
+	XrExtent2Di space_warp_recommended_extent() const;
 	passthrough_type passthrough_supported() const;
 	face_tracker_type face_tracker_supported() const;
 	body_tracker_type body_tracker_supported() const;

@@ -15,10 +15,14 @@ add_library(wivrn-common-base STATIC EXCLUDE_FROM_ALL
 )
 add_dependencies(wivrn-common-base wivrn-version)
 
+find_package(ZLIB REQUIRED)
+
 add_library(wivrn-common STATIC EXCLUDE_FROM_ALL
     crypto.cpp
     smp.cpp
     secrets.cpp
+    spacewarp_codec.cpp
+    spacewarp_flow_codec.cpp
     wivrn_sockets.cpp
     utils/strings.cpp
     vk/allocation.cpp
@@ -26,6 +30,10 @@ add_library(wivrn-common STATIC EXCLUDE_FROM_ALL
     vk/vk_allocator.cpp
     vk/vk_mem_alloc.cpp
 )
+
+if (NOT MSVC)
+    set_source_files_properties(spacewarp_codec.cpp spacewarp_flow_codec.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+endif()
 
 if (WIVRN_BUILD_DASHBOARD OR WIVRN_BUILD_SERVER)
     add_library(wivrn-common-server STATIC EXCLUDE_FROM_ALL
@@ -77,5 +85,12 @@ else()
 endif()
 
 target_include_directories(wivrn-common-base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries(wivrn-common PUBLIC Boost::pfr OpenSSL::Crypto wivrn-external wivrn-common-base)
+target_link_libraries(wivrn-common PUBLIC Boost::pfr OpenSSL::Crypto wivrn-external wivrn-common-base PRIVATE ZLIB::ZLIB)
+if (EXISTS "${CMAKE_SOURCE_DIR}/external/lz4/lz4.c" AND EXISTS "${CMAKE_SOURCE_DIR}/external/lz4/lz4.h")
+    add_library(wivrn-lz4 STATIC EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/external/lz4/lz4.c")
+    target_include_directories(wivrn-lz4 PUBLIC "${CMAKE_SOURCE_DIR}/external/lz4")
+    target_compile_options(wivrn-lz4 PRIVATE -O3 -w)
+    target_link_libraries(wivrn-common PRIVATE wivrn-lz4)
+    target_compile_definitions(wivrn-common PRIVATE WIVRN_HAVE_LZ4=1)
+endif()
 target_compile_definitions(wivrn-common PUBLIC VULKAN_HPP_NO_STRUCT_CONSTRUCTORS)

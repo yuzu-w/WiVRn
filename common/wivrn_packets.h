@@ -35,6 +35,8 @@
 
 #include "packed_quaternion.h"
 #include "smp.h"
+#include "spacewarp_codec.h"
+#include "spacewarp_flow_codec.h"
 #include "wivrn_serialization_types.h"
 
 namespace wivrn
@@ -363,6 +365,16 @@ struct headset_info_packet
 	std::vector<video_codec_capability> supported_codecs; // from preferred to least preferred
 	std::optional<uint8_t> bit_depth;                     // explicit preference
 	std::string system_name;
+
+	// XR_FB_space_warp support (Application SpaceWarp), nullopt when unsupported/disabled
+	struct space_warp_description
+	{
+		uint16_t width;  // XrSystemSpaceWarpPropertiesFB::recommendedMotionVectorImageRectWidth
+		uint16_t height; // XrSystemSpaceWarpPropertiesFB::recommendedMotionVectorImageRectHeight
+
+		bool operator==(const space_warp_description &) const = default;
+	};
+	std::optional<space_warp_description> space_warp;
 
 	// Used for the application list
 	std::string language;
@@ -893,6 +905,90 @@ public:
 	data_holder data;
 };
 
+// SpaceWarp depth enums are shared with the codec (common/spacewarp_codec.h)
+using spacewarp_depth_format = wivrn::spacewarp_depth_format;
+using spacewarp_compression = wivrn::spacewarp_compression;
+using spacewarp_flags = wivrn::spacewarp_flags;
+
+// Low resolution stereo depth for XR_FB_space_warp, sent alongside the video frame
+// with the same frame_idx. See docs/spacewarp/02-stage2-server-protocol-design.md §3.3
+class spacewarp_data_shard
+{
+public:
+	// Worst case UDP datagram (shard 0):
+	// 8 (AES IV) + 1 (variant) + 8 + 2 + 2 (frame/shard/total) + 1 (optional) + 28 (header_t)
+	// + 2 (span size) + 1360 (payload) = 1412 bytes
+	inline static constexpr size_t max_payload_size = 1360;
+	// Safety cap on compressed frame size (~348 KB)
+	inline static constexpr uint16_t max_shards = 256;
+
+	// Matches video_stream_data_shard::frame_idx
+	uint64_t frame_idx;
+	// Shard index within this frame: [0, total_shards - 1]
+	uint16_t shard_idx;
+	// Total number of shards for this frame, 1 <= total_shards <= max_shards
+	uint16_t total_shards;
+
+	// Present on shard_idx == 0 only
+	struct header_t
+	{
+		uint16_t width;                      // Per-eye depth width in pixels (0 for discontinuity-only)
+		uint16_t height;                     // Per-eye depth height in pixels (0 for discontinuity-only)
+		std::array<float, 2> near_z;         // Per-eye positive near clip distance (meters)
+		std::array<float, 2> far_z;          // Per-eye positive finite far clip distance (meters, > near_z)
+		uint32_t uncompressed_size;          // Byte count after decompression, 0 for discontinuity-only packet
+		spacewarp_depth_format depth_format; // Depth encoding
+		spacewarp_compression compression;   // Compression backend
+		uint8_t precision_bits;              // Quantization bits per sample (10..16)
+		uint8_t flags;                       // Bitmask of spacewarp_flags
+	};
+	std::optional<header_t> header;
+
+	// Compressed payload bytes for this shard
+	std::span<uint8_t> payload;
+
+	// Container for the data, read payload instead
+	data_holder data;
+};
+
+// Stage 4b.2: residual (non camera) motion of the eye images, from the server optical flow, sent
+// alongside the video frame with the same frame_idx. See common/spacewarp_flow_codec.h and
+// docs/spacewarp/11-stage4b-residual-optical-flow-design.md §4
+class spacewarp_flow_shard
+{
+public:
+	inline static constexpr size_t max_payload_size = 1360;
+	inline static constexpr uint16_t max_shards = 128; // ~174 KB, the server budget is lower
+
+	// Matches video_stream_data_shard::frame_idx
+	uint64_t frame_idx;
+	uint16_t shard_idx;
+	uint16_t total_shards;
+
+	// Present on shard_idx == 0 only
+	struct header_t
+	{
+		// The residual is relative to this frame: only usable when it is the previous frame
+		// the headset used for SpaceWarp
+		uint64_t prev_frame_idx;
+		uint16_t width;  // per eye grid width (8x8 luma blocks)
+		uint16_t height; // per eye grid height
+		// Luma image size per eye: grid cell (x, y) is centered on luma pixel (8x + 4, 8y + 4)
+		uint16_t luma_width;
+		uint16_t luma_height;
+		std::array<float, 2> ndc_step; // NDC per quantization unit (x, y)
+		uint32_t uncompressed_size;    // 2 * width * height * 2
+		spacewarp_flow_compression compression;
+		uint8_t flags; // reserved
+	};
+	std::optional<header_t> header;
+
+	std::span<uint8_t> payload;
+
+	// Container for the data, read payload instead
+	data_holder data;
+};
+
 struct haptics
 {
 	device_id id;
@@ -988,7 +1084,9 @@ using packets = std::variant<
         stream_tab_change,
         application_list,
         application_icon,
-        running_applications>;
+        running_applications,
+        spacewarp_data_shard,
+        spacewarp_flow_shard>;
 } // namespace to_headset
 } // namespace wivrn
 

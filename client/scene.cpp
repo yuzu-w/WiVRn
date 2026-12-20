@@ -396,6 +396,14 @@ void scene::set_layer_settings(XrCompositionLayerSettingsFlagsFB flags)
 	};
 }
 
+void scene::set_space_warp(std::span<const XrCompositionLayerSpaceWarpInfoFB> space_warp_views)
+{
+	assert(not layers.empty());
+	assert(std::holds_alternative<XrCompositionLayerProjection>(layers.back().composition_layer));
+	assert(space_warp_views.size() == layers.back().color_views.size());
+	layers.back().space_warp_views.assign(space_warp_views.begin(), space_warp_views.end());
+}
+
 void scene::render_end()
 {
 	// Keyboard passthrough is an overlay on top of the VR content (a manually
@@ -414,8 +422,22 @@ void scene::render_end()
 		                [&](XrCompositionLayerProjection & layer) {
 			                layer.views = i.color_views.data();
 
+			                for (auto & color: i.color_views)
+				                color.next = nullptr;
+
 			                for (auto [color, depth]: std::views::zip(i.color_views, i.depth_views))
+			                {
+				                depth.type = XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR;
+				                depth.next = color.next;
 				                color.next = &depth;
+			                }
+
+			                for (auto [color, space_warp]: std::views::zip(i.color_views, i.space_warp_views))
+			                {
+				                space_warp.type = XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB;
+				                space_warp.next = color.next;
+				                color.next = &space_warp;
+			                }
 
 			                return reinterpret_cast<XrCompositionLayerBaseHeader *>(&layer);
 		                },

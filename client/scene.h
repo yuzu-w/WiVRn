@@ -138,8 +138,9 @@ protected:
 
 		std::variant<XrCompositionLayerProjection, XrCompositionLayerQuad, XrCompositionLayerBaseHeader *> composition_layer;
 
-		beman::inplace_vector::inplace_vector<XrCompositionLayerProjectionView, max_views> color_views; // Used by XrCompositionLayerProjection
-		beman::inplace_vector::inplace_vector<XrCompositionLayerDepthInfoKHR, max_views> depth_views;   // Used by XrCompositionLayerProjection
+		beman::inplace_vector::inplace_vector<XrCompositionLayerProjectionView, max_views> color_views;       // Used by XrCompositionLayerProjection
+		beman::inplace_vector::inplace_vector<XrCompositionLayerDepthInfoKHR, max_views> depth_views;         // Used by XrCompositionLayerProjection
+		beman::inplace_vector::inplace_vector<XrCompositionLayerSpaceWarpInfoFB, max_views> space_warp_views; // Used by XrCompositionLayerProjection
 
 		std::optional<XrCompositionLayerColorScaleBiasKHR> color_scale_bias;
 		std::optional<XrCompositionLayerDepthTestFB> depth_test;
@@ -196,6 +197,7 @@ protected:
 	void set_color_scale_bias(XrColor4f scale, XrColor4f bias);
 	void set_depth_test(bool write, XrCompareOpFB op);
 	void set_layer_settings(XrCompositionLayerSettingsFlagsFB flags);
+	void set_space_warp(std::span<const XrCompositionLayerSpaceWarpInfoFB> space_warp_views);
 
 	void render_end();
 

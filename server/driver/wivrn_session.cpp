@@ -54,6 +54,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <magic_enum.hpp>
 #include <multi/comp_multi_interface.h>
 #include <stdexcept>
@@ -285,10 +286,15 @@ wivrn::wivrn_session::wivrn_session(std::unique_ptr<wivrn_connection> connection
 			});
 		}
 	}
+
+	update_spacewarp_depth(get_info().settings.fps_divider);
 }
 
 wivrn_session::~wivrn_session()
 {
+	// Join the depth sender thread first: its sink uses the connection
+	compositor.disable_spacewarp_depth(true);
+
 #if WIVRN_FEATURE_SOLARXR
 	solarxr_device_clear_feeder_devices(static_roles.body);
 #endif
@@ -441,6 +447,17 @@ void wivrn_session::pause_session()
 
 	// FIXME: pause compositor
 
+	// Stop SpaceWarp depth streaming (joins the depth sender thread) before reconnect() resets the
+	// connection sockets; reconnect() replays settings_changed, which re-enables it.
+	{
+		std::lock_guard lock(spacewarp_mutex);
+		if (spacewarp_active_dims)
+		{
+			compositor.disable_spacewarp_depth();
+			spacewarp_active_dims.reset();
+		}
+	}
+
 	// Rotate this connection's trace before it pauses for reconnect.
 	wivrn::trace::flush_session();
 }
@@ -547,6 +564,8 @@ void wivrn_session::operator()(const from_headset::settings_changed & settings)
 	if (settings.preferred_refresh_rate != 0)
 		compositor.set_framerate(settings.preferred_refresh_rate / settings.fps_divider);
 
+	update_spacewarp_depth(settings.fps_divider);
+
 	if (not settings.mirror_gamepad and uinput_handler)
 		uinput_handler->destroy_gamepad();
 
@@ -554,6 +573,113 @@ void wivrn_session::operator()(const from_headset::settings_changed & settings)
 		(*body_tracker)(settings);
 
 	wivrn_ipc_socket_monado->send(std::move(settings));
+}
+
+void wivrn_session::update_spacewarp_depth(uint32_t fps_divider)
+{
+	std::lock_guard lock(spacewarp_mutex);
+
+	std::optional<spacewarp_dims> wanted;
+	if (const auto & sw = headset_info.space_warp)
+	{
+		if (fps_divider > 1 or compositor.depth_capture_forced())
+		{
+			wanted = spacewarp_clamp_dims(sw->width, sw->height);
+			if (not wanted)
+				U_LOG_W("SpaceWarp: invalid recommended size %ux%u, depth streaming disabled", sw->width, sw->height);
+		}
+	}
+
+	if (not wanted)
+	{
+		if (spacewarp_active_dims)
+		{
+			U_LOG_I("SpaceWarp: depth streaming disabled (fps_divider=%u)", fps_divider);
+			compositor.disable_spacewarp_depth();
+			spacewarp_active_dims.reset();
+		}
+		else if (not compositor.depth_capture_forced() and compositor.has_depth_capture())
+		{
+			// The compositor constructor creates a sink-less capture when external_depth is enabled
+			// in the configuration: release it so headsets that do not use depth (no XR_FB_space_warp)
+			// do not pay for the GPU downsample + layer_commit semaphore wait on every frame.
+			U_LOG_I("SpaceWarp: releasing unused depth capture (fps_divider=%u)", fps_divider);
+			compositor.disable_spacewarp_depth();
+		}
+		return;
+	}
+
+	if (spacewarp_active_dims and spacewarp_active_dims->width == wanted->width and spacewarp_active_dims->height == wanted->height and compositor.has_depth_capture())
+		return;
+
+	U_LOG_I("SpaceWarp: depth streaming enabled, headset recommends %ux%u, requesting %ux%u (fps_divider=%u)",
+	        headset_info.space_warp->width,
+	        headset_info.space_warp->height,
+	        wanted->width,
+	        wanted->height,
+	        fps_divider);
+	try
+	{
+		compositor.configure_spacewarp_depth(
+		        wanted->width,
+		        wanted->height,
+		        [this](const encoded_depth_frame & f) { send_spacewarp_depth(f); });
+		spacewarp_active_dims = wanted;
+	}
+	catch (const std::exception & e)
+	{
+		U_LOG_E("SpaceWarp: failed to configure depth capture: %s", e.what());
+		compositor.disable_spacewarp_depth();
+		spacewarp_active_dims.reset();
+	}
+}
+
+void wivrn_session::send_spacewarp_depth(const encoded_depth_frame & frame)
+{
+	// Runs on depth_capture's sender thread, concurrently with the video encoder senders.
+	// wivrn_connection::send_stream is thread safe (UDP: thread_local encrypter + atomic IV,
+	// TCP: socket mutex). connection is not replaced on reconnect (reset in place) and
+	// outlives the sender thread (joined in ~wivrn_session / ~compositor).
+	// Network errors are ignored here, like the video encoder does; the net thread handles disconnection.
+	const size_t max_payload = connection->has_stream()
+	                                   ? to_headset::spacewarp_data_shard::max_payload_size
+	                                   : std::numeric_limits<uint32_t>::max();
+
+	const size_t shards = spacewarp_emit_shards(frame, max_payload, [&](to_headset::spacewarp_data_shard && shard) {
+		try
+		{
+			connection->send_stream(std::move(shard));
+		}
+		catch (...)
+		{
+		}
+	});
+
+	if (shards == 0)
+		U_LOG_W("SpaceWarp: dropped depth frame %lu (%zu bytes compressed)",
+		        static_cast<unsigned long>(frame.frame_idx),
+		        frame.compressed_payload.size());
+}
+
+void wivrn_session::send_spacewarp_flow(const encoded_flow_frame & frame)
+{
+	// Same threading rules as send_spacewarp_depth
+	const size_t max_payload = connection->has_stream()
+	                                   ? to_headset::spacewarp_flow_shard::max_payload_size
+	                                   : std::numeric_limits<uint32_t>::max();
+	const size_t shards = spacewarp_emit_flow_shards(frame, max_payload, [&](to_headset::spacewarp_flow_shard && shard) {
+		try
+		{
+			connection->send_stream(std::move(shard));
+		}
+		catch (...)
+		{
+		}
+	});
+	if (shards == 0)
+		U_LOG_W("SpaceWarp: dropped flow frame %lu (%zu bytes compressed)",
+		        static_cast<unsigned long>(frame.frame_idx),
+		        frame.compressed_payload.size());
 }
 
 static xrt_device_name get_name(interaction_profile profile)
@@ -1280,6 +1406,7 @@ std::pair<bool, std::optional<std::string>> wivrn_session::validate_headset_info
 		refuse |= prev_info.user_presence != info.user_presence;
 		refuse |= prev_info.passthrough != info.passthrough;
 		refuse |= prev_info.body_tracking != info.body_tracking;
+		refuse |= prev_info.space_warp != info.space_warp;
 
 		refuse |= prev_info.available_refresh_rates != info.available_refresh_rates;
 

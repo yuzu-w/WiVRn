@@ -28,6 +28,7 @@
 #include "vk/check.h"
 #include "xr/check.h"
 #include "xr/instance.h"
+#include <algorithm>
 #include <cassert>
 #include <stdexcept>
 #include <openxr/openxr_platform.h>
@@ -73,6 +74,33 @@ xr::system::system(xr::instance & inst, XrFormFactor formfactor)
 		CHECK_XR(xrGetSystemProperties(inst, id, &prop));
 
 		keyboard_tracking_supported_ = tracker_prop.supportsDynamicObjectTracker and keyboard_prop.supportsDynamicObjectKeyboard;
+	}
+
+	if (inst.has_extension(XR_FB_SPACE_WARP_EXTENSION_NAME))
+	{
+		XrSystemSpaceWarpPropertiesFB sw_prop{
+		        .type = XR_TYPE_SYSTEM_SPACE_WARP_PROPERTIES_FB,
+		};
+
+		XrSystemProperties prop{
+		        .type = XR_TYPE_SYSTEM_PROPERTIES,
+		        .next = &sw_prop,
+		};
+		CHECK_XR(xrGetSystemProperties(inst, id, &prop));
+
+		if (prop.graphicsProperties.maxSwapchainImageWidth > 0)
+			sw_prop.recommendedMotionVectorImageRectWidth = std::min(
+			        sw_prop.recommendedMotionVectorImageRectWidth,
+			        prop.graphicsProperties.maxSwapchainImageWidth);
+		if (prop.graphicsProperties.maxSwapchainImageHeight > 0)
+			sw_prop.recommendedMotionVectorImageRectHeight = std::min(
+			        sw_prop.recommendedMotionVectorImageRectHeight,
+			        prop.graphicsProperties.maxSwapchainImageHeight);
+
+		space_warp_properties_ = sw_prop;
+		space_warp_supported_ =
+		        sw_prop.recommendedMotionVectorImageRectWidth > 0 and
+		        sw_prop.recommendedMotionVectorImageRectHeight > 0;
 	}
 
 	body_tracker = xr::body_tracker_supported(inst, *this);
@@ -306,6 +334,11 @@ XrSystemBoundaryVisibilityPropertiesMETA xr::system::boundary_visibility_propert
 	return boundary_prop;
 }
 
+XrSystemSpaceWarpPropertiesFB xr::system::space_warp_properties() const
+{
+	return space_warp_properties_;
+}
+
 xr::passthrough_type xr::system::passthrough_supported() const
 {
 	if (utils::contains(environment_blend_modes(XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO), XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND))
@@ -368,6 +401,19 @@ bool xr::system::hand_mesh_fb_supported() const
 bool xr::system::keyboard_tracking_supported() const
 {
 	return keyboard_tracking_supported_;
+}
+
+bool xr::system::space_warp_supported() const
+{
+	return space_warp_supported_;
+}
+
+XrExtent2Di xr::system::space_warp_recommended_extent() const
+{
+	return {
+	        static_cast<int32_t>(space_warp_properties_.recommendedMotionVectorImageRectWidth),
+	        static_cast<int32_t>(space_warp_properties_.recommendedMotionVectorImageRectHeight),
+	};
 }
 
 vk::raii::PhysicalDevice xr::system::physical_device(vk::raii::Instance & vulkan) const

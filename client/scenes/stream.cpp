@@ -36,6 +36,7 @@
 #include "decoder/shard_accumulator.h"
 #include "inplace_vector.hpp"
 #include "spdlog/spdlog.h"
+#include "utils/env.h"
 #include "utils/i18n.h"
 #include "utils/named_thread.h"
 #include "utils/ranges.h"
@@ -344,6 +345,23 @@ std::shared_ptr<scenes::stream> scenes::stream::create(std::unique_ptr<wivrn_ses
 		info.passthrough = self->system.passthrough_supported() != xr::passthrough_type::none;
 		info.system_name = std::string(self->system.properties().systemName);
 
+		// Application SpaceWarp: the server only streams depth (Stage 2) when this is set
+		if (self->system.space_warp_supported() and application::get_hmd_traits().spacewarp_enabled)
+		{
+			const XrExtent2Di sw_extent = self->system.space_warp_recommended_extent();
+			if (sw_extent.width > 0 and sw_extent.height > 0)
+			{
+				info.space_warp = from_headset::headset_info_packet::space_warp_description{
+				        .width = uint16_t(std::min<int32_t>(sw_extent.width, wivrn::spacewarp_max_depth_dim)),
+				        .height = uint16_t(std::min<int32_t>(sw_extent.height, wivrn::spacewarp_max_depth_dim)),
+				};
+				// Must exist before the network thread starts
+				self->depth_receiver = std::make_unique<wivrn::spacewarp_depth_receiver>();
+				self->flow_receiver = std::make_unique<wivrn::spacewarp_flow_receiver>();
+				spdlog::info("Advertising XR_FB_space_warp to the server: {}x{}", info.space_warp->width, info.space_warp->height);
+			}
+		}
+
 		audio::get_audio_description(info);
 		if (not(config.check_feature(feature::microphone)))
 			info.microphone = {};
@@ -463,6 +481,13 @@ std::shared_ptr<scenes::stream> scenes::stream::create(std::unique_ptr<wivrn_ses
 
 void scenes::stream::on_focused()
 {
+	reset_late_latch();
+	last_display_time = 0;
+	last_should_render = false;
+	runtime_half_rate_streak = 0;
+	last_runtime_throttled = false;
+	sync_fps_divider();
+
 	gui_status_last_change = instance.now();
 
 	const auto & profile = application::get_hmd_traits().controller_profile;
@@ -606,6 +631,8 @@ void scenes::stream::on_unfocused()
 	apps.reset();
 
 	imgui_ctx.reset();
+	spacewarp.reset();
+	spacewarp_discontinuity = true;
 }
 
 scenes::stream::~stream()
@@ -617,6 +644,20 @@ scenes::stream::~stream()
 
 	if (network_thread.joinable())
 		network_thread.join();
+}
+
+void scenes::stream::operator()(to_headset::spacewarp_data_shard && shard)
+{
+	// Network thread: reassembly only, decompression happens on the receiver's worker thread
+	if (depth_receiver)
+		depth_receiver->push_shard(std::move(shard));
+}
+
+void scenes::stream::operator()(to_headset::spacewarp_flow_shard && shard)
+{
+	// Network thread: reassembly only, decompression happens on the receiver's worker thread
+	if (flow_receiver)
+		flow_receiver->push_shard(std::move(shard));
 }
 
 void scenes::stream::push_blit_handle(shard_accumulator * decoder, std::shared_ptr<shard_accumulator::blit_handle> handle)
@@ -836,6 +877,33 @@ bool scenes::stream::is_gui_interactable() const
 	return is_interactable(gui_status);
 }
 
+void scenes::stream::reset_late_latch()
+{
+	late_latch = {};
+	compact_late_latch_sleep = 0;
+}
+
+uint32_t scenes::stream::sync_fps_divider()
+{
+	const uint32_t divider = std::max<uint32_t>(1, application::get_config().fps_divider);
+	if (divider != active_fps_divider)
+	{
+		const bool was_divided = active_fps_divider > 1;
+		const bool is_divided = divider > 1;
+		active_fps_divider = divider;
+		runtime_half_rate_streak = 0;
+		last_runtime_throttled = false;
+		reset_late_latch();
+		if (is_divided and not was_divided)
+			spdlog::info("Half-rate mode enabled (fps_divider={}): disabling late_frame_selection and late_latch", divider);
+		else if (not is_divided and was_divided)
+			spdlog::info("Full-rate mode restored (fps_divider={}): re-enabling late_frame_selection and late_latch", divider);
+		else
+			spdlog::info("Divided framerate updated (fps_divider={})", divider);
+	}
+	return active_fps_divider;
+}
+
 void scenes::stream::before_wait_frame()
 {
 	// Late latch: the runtime measures the application frame time from the
@@ -849,6 +917,12 @@ void scenes::stream::before_wait_frame()
 	const auto & traits = application::get_hmd_traits();
 	late_latch.sleep_duration = 0;
 	late_latch.target_display_time = 0;
+
+	// Disable late latch when rendering at a divided framerate (e.g. fps_divider == 2):
+	// single-period vsync targeting conflicts with half-rate pacing and would falsely
+	// trigger slot_rejected and extra_safety panic ramp-up.
+	if (sync_fps_divider() > 1)
+		return;
 
 	const XrDuration period = display_time_period;
 	// Wait for the work time window to be filled before trusting the p99
@@ -881,6 +955,8 @@ void scenes::stream::before_wait_frame()
 
 void scenes::stream::late_latch_begin_frame(const XrFrameState & frame_state)
 {
+	if (sync_fps_divider() > 1)
+		return;
 	late_latch.window_prediction += frame_state.predictedDisplayTime - instance.now();
 	late_latch.slot_rejected = late_latch.target_display_time and frame_state.predictedDisplayPeriod and
 	                           frame_state.predictedDisplayTime > late_latch.target_display_time + frame_state.predictedDisplayPeriod / 2;
@@ -891,6 +967,8 @@ void scenes::stream::late_latch_begin_frame(const XrFrameState & frame_state)
 
 void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_frame)
 {
+	if (sync_fps_divider() > 1)
+		return;
 	if (not late_latch.timing)
 		return;
 	late_latch.timing = false;
@@ -920,7 +998,12 @@ void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_fram
 	// it too late. Skipped display periods also happen for unrelated reasons
 	// (system overlays, refresh rate changes) and are only reported.
 	late_latch.window_rejected += late_latch.slot_rejected;
-	const bool late = late_latch.slot_rejected;
+	// After an increase, give the runtime time to follow the new wake up time
+	// before counting rejections again
+	const bool settling = late_latch.settle_frames > 0;
+	if (settling)
+		--late_latch.settle_frames;
+	const bool late = late_latch.slot_rejected and not settling;
 
 	// Panic path: when most frames are late the runtime pipeline settles at half
 	// the frame rate, so react within a few frames instead of a full window
@@ -928,11 +1011,12 @@ void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_fram
 	late_latch.panic_skips += late;
 	if (late_latch.panic_frames >= late_latch_state::panic_window)
 	{
-		if (adapt and late_latch.panic_skips > late_latch_state::skip_ratio_panic * late_latch.panic_frames and late_latch.extra_safety < late_latch_state::extra_safety_max)
+		if (adapt and late_latch.panic_skips > late_latch_state::skip_ratio_panic * late_latch.panic_frames and late_latch.extra_safety < late_latch.extra_safety_cap)
 		{
 			late_latch.calm_windows = 0;
 			late_latch.calm_windows_before_decrease = std::min(late_latch.calm_windows_before_decrease * 2, late_latch_state::calm_windows_max);
-			late_latch.extra_safety = std::min(late_latch.extra_safety + late_latch_state::extra_safety_step_panic, late_latch_state::extra_safety_max);
+			late_latch.extra_safety = std::min(late_latch.extra_safety + late_latch_state::extra_safety_step_panic, late_latch.extra_safety_cap);
+			late_latch.settle_frames = late_latch_state::settle_frames_after_increase;
 			spdlog::info("late latch: {}/{} rejected frames, safety margin increased to {}us", late_latch.panic_skips, late_latch.panic_frames, late_latch.extra_safety / 1000);
 		}
 		late_latch.panic_frames = 0;
@@ -951,6 +1035,18 @@ void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_fram
 	}
 	if (late_latch.window_frames >= late_latch_state::stats_window)
 	{
+		// Live cap for A/B tests: setprop debug.wivrn.late_latch_extra_safety_max <us>
+		const XrDuration cap = std::min<XrDuration>(
+		        XrDuration(env<uint32_t>("late_latch_extra_safety_max").value_or(late_latch_state::extra_safety_max / 1000)) * 1000,
+		        late_latch_state::extra_safety_max);
+		if (cap != late_latch.extra_safety_cap)
+		{
+			late_latch.extra_safety_cap = cap;
+			spdlog::info("late latch: extra safety cap set to {}us", cap / 1000);
+		}
+		if (late_latch.extra_safety > cap)
+			late_latch.extra_safety = cap;
+
 		late_latch.repeat_ratio = float(late_latch.window_repeats) / late_latch.window_frames;
 		late_latch.skip_ratio = float(late_latch.window_skips) / late_latch.window_frames;
 
@@ -973,11 +1069,12 @@ void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_fram
 		if (not adapt)
 		{
 		}
-		else if (late_ratio > late_latch_state::skip_ratio_high)
+		else if (late_ratio > late_latch_state::skip_ratio_high and late_latch.extra_safety < late_latch.extra_safety_cap)
 		{
 			late_latch.calm_windows = 0;
 			late_latch.calm_windows_before_decrease = std::min(late_latch.calm_windows_before_decrease * 2, late_latch_state::calm_windows_max);
-			late_latch.extra_safety = std::min(late_latch.extra_safety + late_latch_state::extra_safety_step_up, late_latch_state::extra_safety_max);
+			late_latch.extra_safety = std::min(late_latch.extra_safety + late_latch_state::extra_safety_step_up, late_latch.extra_safety_cap);
+			late_latch.settle_frames = late_latch_state::settle_frames_after_increase;
 			spdlog::info("late latch: {:.1f}% rejected frames, safety margin increased to {}us", 100 * late_ratio, late_latch.extra_safety / 1000);
 		}
 		else if (late_ratio < late_latch_state::skip_ratio_low)
@@ -1015,6 +1112,10 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	std::shared_lock lock(decoder_mutex);
 	if (not frame_state.shouldRender or decoders[0].empty() or decoders[1].empty() or state_ == state::shutdown)
 	{
+		runtime_half_rate_streak = 0;
+		last_runtime_throttled = false;
+		if (spacewarp)
+			spacewarp->reset_history();
 		// TODO: stop/restart video stream
 		session.begin_frame();
 		session.end_frame(frame_state.predictedDisplayTime, {});
@@ -1067,18 +1168,18 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		}
 	}
 
-	std::array<XrPosef, view_count> pose;
+	std::array<XrPosef, view_count> pose{};
 	std::array<XrFovf, view_count> fov{};
 	std::array<bool, view_count> valid_fov{};
 	std::array<wivrn::to_headset::foveation_parameter, view_count> foveation;
 
-	// Pick the cropped/full FOV mode from the current frames, before begin_frame
-	// as it may recreate the swapchain. The frame actually displayed is selected
-	// later, after the swapchain image is acquired with late frame selection.
-	bool cropped = false;
+	// Pick the cropped/full FOV mode and swapchain size from the current frames,
+	// before begin_frame as it may recreate the swapchain. The frame actually
+	// displayed is selected later, after the swapchain image is acquired with
+	// late frame selection.
+	int32_t pre_max_width = 0;
+	int32_t pre_max_height = 0;
 	{
-		int32_t max_width = 0;
-		int32_t max_height = 0;
 		auto blit_handles = common_frame(frame_state.predictedDisplayTime);
 		for (size_t i = 0; i < view_count; ++i)
 		{
@@ -1089,16 +1190,38 @@ void scenes::stream::render(const XrFrameState & frame_state)
 			fov[i] = blit_handle->view_info.fov[i];
 			valid_fov[i] = true;
 			auto extent = stream_defoveator::defoveated_size(blit_handle->view_info.foveation[i]);
-			max_width = std::max(max_width, extent.width);
-			max_height = std::max(max_height, extent.height);
+			pre_max_width = std::max(pre_max_width, extent.width);
+			pre_max_height = std::max(pre_max_height, extent.height);
 		}
 
-		if (max_width > 0 and max_height > 0)
-		{
-			cropped = foveation_center.is_cropped(fov, valid_fov);
-			ensure_swapchain(cropped, max_width, max_height);
-		}
+		if (pre_max_width > 0 and pre_max_height > 0)
+			ensure_swapchain(foveation_center.is_cropped(fov, valid_fov), pre_max_width, pre_max_height);
 	}
+
+	const uint32_t fps_div = sync_fps_divider();
+	const XrDuration panel_period =
+	        (video_stream_description and video_stream_description->refresh_rate > 1.0f)
+	                ? static_cast<XrDuration>(1'000'000'000.0 / video_stream_description->refresh_rate)
+	                : frame_state.predictedDisplayPeriod;
+	const XrDuration effective_step = std::max<XrDuration>(real_display_period.load(), frame_state.predictedDisplayPeriod);
+	if (fps_div > 1 and panel_period > 0 and effective_step >= panel_period * 3 / 2)
+		runtime_half_rate_streak = std::min(runtime_half_rate_streak + 1u, 4u);
+	else
+		runtime_half_rate_streak = 0;
+
+	const bool runtime_throttled = (fps_div > 1) and (runtime_half_rate_streak >= 2u);
+	if (runtime_throttled != last_runtime_throttled)
+	{
+		last_runtime_throttled = runtime_throttled;
+		spdlog::info("Half-rate pacing: runtime_throttled={} (step={}us, panel_period={}us)",
+		             runtime_throttled,
+		             effective_step / 1000,
+		             panel_period / 1000);
+	}
+	ensure_spacewarp(
+	        fps_div > 1 and
+	        system.space_warp_supported() and
+	        application::get_hmd_traits().spacewarp_enabled);
 
 	session.begin_frame();
 
@@ -1116,7 +1239,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	command_buffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *query_pool, 0);
 
 	bool use_alpha = false;
-	auto now = instance.now();
+	XrTime now = 0;
 
 	std::array<stream_defoveator::input, view_count> images;
 
@@ -1124,6 +1247,10 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	// If no such frame exists, use the latest frame for each decoder
 	auto select_frames = [&]() {
 		current_blit_handles = common_frame(frame_state.predictedDisplayTime);
+		// Sample after common_frame (and after swapchain.wait() in the late
+		// selection path) so feedback.blitted reflects the actual selection time
+		// and is never earlier than received_from_decoder.
+		now = instance.now();
 		valid_fov.fill(false);
 		for (size_t i = 0; i < view_count + use_alpha; ++i)
 		{
@@ -1229,12 +1356,14 @@ void scenes::stream::render(const XrFrameState & frame_state)
 				}
 			}
 		}
-		last_foveation = foveation;
 	};
 
-	// Allow the headset to time warp if we are redisplaying a frame
+	// Allow the headset to time warp if we are redisplaying a frame.
+	// When the OpenXR runtime itself throttles xrWaitFrame to half rate (VSnc=2),
+	// discarding a frame drops output to quarter rate, so keep submitting every wait slot.
 	auto should_render = [&]() {
 		return (not application::get_hmd_traits().discard_frame) or
+		       runtime_throttled or
 		       std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed < 2; }) or
 		       is_gui_interactable();
 	};
@@ -1250,39 +1379,12 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		return max;
 	};
 
-	// Make sure the swapchain is large enough for the given extents, clamp them otherwise
-	auto ensure_swapchain = [&](XrExtent2Di extents[view_count], XrExtent2Di max) {
-		if (not swapchain)
-			setup_reprojection_swapchain(max.width, max.height, foveation_center.use_meta_swapchain(cropped));
-		else if (swapchain.width() < max.width or swapchain.height() < max.height)
-		{
-			// If the defoveated image is larger than the swapchain, try to reallocate one
-			try
-			{
-				spdlog::info("Recreating swapchain, from {}x{} to {}x{}",
-				             swapchain.width(),
-				             swapchain.height(),
-				             max.width,
-				             max.height);
-				setup_reprojection_swapchain(max.width, max.height, foveation_center.use_meta_swapchain(cropped));
-			}
-			catch (std::exception & e)
-			{
-				spdlog::warn("failed to increase swapchain size");
-				for (size_t i = 0; i < view_count; ++i)
-				{
-					extents[i].width = std::min(extents[i].width, swapchain.width());
-					extents[i].height = std::min(extents[i].height, swapchain.height());
-				}
-			}
-		}
-	};
-
-	// Late frame selection: acquire the swapchain image first, using the previous
-	// foveation parameters to size it, and only then pick the decoded frame so that
-	// the newest possible one is displayed.
-	// Needs an existing swapchain, the first frame goes through the regular path.
-	const bool late_selection = application::get_hmd_traits().late_frame_selection and swapchain and last_foveation;
+	// Late frame selection: acquire the swapchain image first (already sized
+	// before begin_frame), and only then pick the decoded frame so that the
+	// newest possible one is displayed.
+	// Disabled when fps_divider > 1 unless the runtime already throttles xrWaitFrame
+	// (VSnc=2), so unthrottled half-rate mode uses should_render() + discard_frame.
+	const bool late_selection = application::get_hmd_traits().late_frame_selection and swapchain and (fps_div == 1 or runtime_throttled);
 
 	if (not late_selection)
 		select_frames();
@@ -1295,7 +1397,8 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	{
 		if (late_selection)
 		{
-			ensure_swapchain(extents, compute_extents(*last_foveation, extents));
+			assert(swapchain);
+			foveation_center.update(fov, valid_fov, swapchain, frame_state.predictedDisplayTime);
 			image_index = swapchain.acquire();
 			swapchain.wait();
 
@@ -1306,29 +1409,47 @@ void scenes::stream::render(const XrFrameState & frame_state)
 			// without rendering to it makes the compositor show it anyway and
 			// causes a visible glitch on every repeated frame.
 			XrExtent2Di max = compute_extents(foveation, extents);
-			if (swapchain.width() < max.width or swapchain.height() < max.height)
+			const bool new_cropped = foveation_center.is_cropped(fov, valid_fov);
+			// Only attempt to grow if the newly selected frame actually requires a
+			// larger swapchain than what was already tried before begin_frame.
+			const bool need_grow = (max.width > pre_max_width or max.height > pre_max_height) and
+			                       (swapchain.width() < max.width or swapchain.height() < max.height);
+			if (max.width > 0 and max.height > 0 and
+			    (need_grow or foveation_center.needs_swapchain_recreation(new_cropped)))
 			{
-				// Foveation parameters changed, rare: release the image and start again
+				// Resolution or FOV crop mode changed between begin_frame and frame selection, rare
 				swapchain.release();
-				ensure_swapchain(extents, max);
+				ensure_swapchain(new_cropped, max.width, max.height);
+				foveation_center.update(fov, valid_fov, swapchain, frame_state.predictedDisplayTime);
 				image_index = swapchain.acquire();
 				swapchain.wait();
 			}
 		}
 		else
 		{
-			ensure_swapchain(extents, compute_extents(foveation, extents));
+			XrExtent2Di max = compute_extents(foveation, extents);
+			const bool new_cropped = foveation_center.is_cropped(fov, valid_fov);
+			const bool need_grow = (max.width > pre_max_width or max.height > pre_max_height) and
+			                       (not swapchain or swapchain.width() < max.width or swapchain.height() < max.height);
+			if (max.width > 0 and max.height > 0 and
+			    (need_grow or foveation_center.needs_swapchain_recreation(new_cropped)))
+			{
+				ensure_swapchain(new_cropped, max.width, max.height);
+			}
+			assert(swapchain);
+			foveation_center.update(fov, valid_fov, swapchain, frame_state.predictedDisplayTime);
 			image_index = swapchain.acquire();
 			swapchain.wait();
 		}
-	}
 
-	if (render_frame)
-	{
 		assert(swapchain);
 		assert(image_index >= 0);
 
-		foveation_center.update(fov, valid_fov, swapchain, frame_state.predictedDisplayTime);
+		for (size_t i = 0; i < view_count; ++i)
+		{
+			extents[i].width = std::min(extents[i].width, swapchain.width());
+			extents[i].height = std::min(extents[i].height, swapchain.height());
+		}
 
 		// defoveate the image, apply scale/bias
 		switch (gui_status)
@@ -1359,6 +1480,148 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		                      {scale, scale, scale, 1.},
 		                      {bias, bias, bias, 0.},
 		                      image_index);
+
+		std::optional<stream_spacewarp::acquired_frame> sw_frame;
+		std::optional<std::array<XrCompositionLayerSpaceWarpInfoFB, view_count>> space_warp_info;
+		if (spacewarp)
+			spacewarp->poll_live_properties();
+		const bool frame_cropped = foveation_center.is_cropped(fov, valid_fov);
+		const bool submit_spacewarp =
+		        spacewarp.has_value() and
+		        spacewarp->live_enabled() and
+		        not is_gui_interactable() and
+		        (not frame_cropped or application::get_hmd_traits().spacewarp_allow_cropped_fov);
+		if (submit_spacewarp)
+		{
+			try
+			{
+				const bool have_both_eyes = current_blit_handles[0] and current_blit_handles[1];
+				const uint64_t frame_idx = have_both_eyes ? current_blit_handles[0]->feedback.frame_index : 0;
+				const bool eye_frames_match =
+				        have_both_eyes and
+				        current_blit_handles[0]->feedback.frame_index == current_blit_handles[1]->feedback.frame_index;
+				const bool repeated =
+				        std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed >= 2; });
+
+				// Stage 2: non-blocking lookup of the depth map matching the displayed video frame
+				std::shared_ptr<const wivrn::decoded_depth_frame> depth_frame;
+				bool depth_stream_active = false;
+				if (depth_receiver)
+				{
+					if (eye_frames_match)
+						depth_frame = depth_receiver->lookup(frame_idx);
+					depth_stream_active = depth_receiver->active(std::chrono::milliseconds(500));
+				}
+				auto sw_depth = spacewarp->select_depth(depth_frame.get(), depth_stream_active);
+
+				// Stage 4b.2: residual motion for the same frame (only used with real depth)
+				std::shared_ptr<const wivrn::decoded_flow_frame> flow_frame;
+				if (flow_receiver and eye_frames_match and sw_depth.frame)
+					flow_frame = flow_receiver->lookup(frame_idx);
+
+				if (spacewarp->force_const_depth())
+					++spacewarp_depth_stats.forced;
+				else if (sw_depth.frame)
+					++spacewarp_depth_stats.real;
+				else if (depth_frame)
+					++spacewarp_depth_stats.marker;
+				else if (depth_stream_active)
+					++spacewarp_depth_stats.missing;
+				else
+					++spacewarp_depth_stats.idle;
+				if (frame_state.predictedDisplayTime - spacewarp_depth_stats.last_log > 10'000'000'000)
+				{
+					if (spacewarp_depth_stats.last_log and depth_receiver)
+					{
+						const auto rx = depth_receiver->get_stats();
+						const uint64_t avg_decode_us = rx.frames_decoded ? (rx.decode_time_ns / rx.frames_decoded) / 1000 : 0;
+						spdlog::info("SpaceWarp depth: real={} marker={} missing={} idle={} forced={} | rx shards={} dup={} invalid={} stale={} decoded={} failed={} evicted={} queue_drop={} avg_decode_us={}",
+						             spacewarp_depth_stats.real,
+						             spacewarp_depth_stats.marker,
+						             spacewarp_depth_stats.missing,
+						             spacewarp_depth_stats.idle,
+						             spacewarp_depth_stats.forced,
+						             rx.shards_received,
+						             rx.shards_duplicate,
+						             rx.shards_invalid,
+						             rx.shards_stale,
+						             rx.frames_decoded,
+						             rx.frames_decode_failed,
+						             rx.frames_evicted_incomplete,
+						             rx.frames_dropped_queue,
+						             avg_decode_us);
+						if (flow_receiver)
+						{
+							const auto frx = flow_receiver->get_stats();
+							spdlog::info("SpaceWarp flow: used={} missing={} mismatch={} off={} | rx shards={} invalid={} decoded={} failed={} evicted={} dropped={} avg_decode_us={}",
+							             spacewarp_depth_stats.flow_used,
+							             spacewarp_depth_stats.flow_missing,
+							             spacewarp_depth_stats.flow_mismatch,
+							             spacewarp_depth_stats.flow_off,
+							             frx.shards,
+							             frx.shards_invalid,
+							             frx.frames_decoded,
+							             frx.frames_failed,
+							             frx.frames_evicted,
+							             frx.frames_dropped,
+							             frx.frames_decoded ? frx.decode_time_ns / frx.frames_decoded / 1000 : 0);
+						}
+					}
+					const XrTime last_log = frame_state.predictedDisplayTime;
+					spacewarp_depth_stats = {};
+					spacewarp_depth_stats.last_log = last_log;
+				}
+
+				sw_frame.emplace(spacewarp->acquire());
+				stream_spacewarp::frame_input sw_input{
+				        .frame_index = frame_idx,
+				        .eye_frames_match = eye_frames_match,
+				        .repeated_frame = repeated,
+				        .predicted_display_time = frame_state.predictedDisplayTime,
+				        .predicted_display_period = frame_state.predictedDisplayPeriod,
+				        .fps_divider = active_fps_divider,
+				        .height_offset = application::get_config().get_height_offset(),
+				        .cropped = frame_cropped,
+				        .use_alpha = use_alpha,
+				        .external_discontinuity = spacewarp_discontinuity.exchange(false),
+				        .pose = pose,
+				        .fov = fov,
+				        .depth = sw_depth,
+				        .flow = flow_frame.get(),
+				};
+				space_warp_info = spacewarp->record(command_buffer, *sw_frame, sw_input);
+				switch (spacewarp->last_flow_status())
+				{
+					case stream_spacewarp::flow_status::used:
+						++spacewarp_depth_stats.flow_used;
+						break;
+					case stream_spacewarp::flow_status::missing:
+						++spacewarp_depth_stats.flow_missing;
+						break;
+					case stream_spacewarp::flow_status::mismatch:
+						++spacewarp_depth_stats.flow_mismatch;
+						break;
+					case stream_spacewarp::flow_status::off:
+						++spacewarp_depth_stats.flow_off;
+						break;
+					case stream_spacewarp::flow_status::not_applicable:
+						break;
+				}
+			}
+			catch (std::exception & e)
+			{
+				spdlog::error("XR_FB_space_warp frame render failed: {}", e.what());
+				sw_frame.reset();
+				space_warp_info.reset();
+				spacewarp->reset_history();
+				spacewarp_discontinuity = true;
+			}
+		}
+		else if (spacewarp)
+		{
+			spacewarp->reset_history();
+			spacewarp_discontinuity = false;
+		}
 
 #if WIVRN_USE_V4L2
 		// the blit handles keep CAPTURE buffers alive until this cmd buffer's fence has completed
@@ -1424,10 +1687,13 @@ void scenes::stream::render(const XrFrameState & frame_state)
 
 		device.resetFences(*fence);
 		queue.lock()->submit(submit_info, *fence);
+		query_pool_filled = true;
 #if WIVRN_FEATURE_RENDERDOC
 		renderdoc_end(*vk_instance);
 #endif
 		swapchain.release();
+		if (sw_frame)
+			sw_frame->release();
 
 		if (use_alpha)
 			session.enable_passthrough(system);
@@ -1489,6 +1755,9 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		        application::space(xr::spaces::world),
 		        layer_view);
 
+		if (space_warp_info)
+			set_space_warp(*space_warp_info);
+
 		if (const configuration::openxr_post_processing_settings openxr_post_processing = application::get_config().openxr_post_processing;
 		    (openxr_post_processing.sharpening | openxr_post_processing.super_sampling) > 0)
 			set_layer_settings(openxr_post_processing.sharpening | openxr_post_processing.super_sampling);
@@ -1499,7 +1768,8 @@ void scenes::stream::render(const XrFrameState & frame_state)
 
 		try
 		{
-			late_latch.submit_time = std::chrono::steady_clock::now();
+			if (late_latch.timing)
+				late_latch.submit_time = std::chrono::steady_clock::now();
 			render_end();
 		}
 		catch (std::system_error & e)
@@ -1603,8 +1873,6 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		}
 	}
 
-	query_pool_filled = true;
-
 	late_latch_end_frame(
 	        std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed >= 2; }),
 	        skipped_frame);
@@ -1641,6 +1909,9 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
 
 	if (defoveator)
 		defoveator->reset_pipelines();
+	if (spacewarp)
+		spacewarp->reset_history();
+	spacewarp_discontinuity = true;
 }
 
 void scenes::stream::setup_reprojection_swapchain(uint32_t swapchain_width, uint32_t swapchain_height, bool foveation)
@@ -1693,6 +1964,7 @@ void scenes::stream::ensure_swapchain(bool cropped, uint32_t width, uint32_t hei
 		{
 			setup_reprojection_swapchain(width, height, foveation_center.use_meta_swapchain(cropped));
 			foveation_center.on_swapchain_recreated(cropped);
+			spacewarp_discontinuity = true;
 		}
 		catch (std::exception & e)
 		{
@@ -1702,6 +1974,31 @@ void scenes::stream::ensure_swapchain(bool cropped, uint32_t width, uint32_t hei
 	else
 	{
 		foveation_center.set_cropped(cropped);
+	}
+}
+
+void scenes::stream::ensure_spacewarp(bool enable)
+{
+	if (enable)
+	{
+		if (not spacewarp and not spacewarp_init_failed)
+		{
+			try
+			{
+				spacewarp.emplace(instance, system, session, device, physical_device);
+				spacewarp_discontinuity = true;
+			}
+			catch (std::exception & e)
+			{
+				spdlog::error("Disabling XR_FB_space_warp: {}", e.what());
+				spacewarp_init_failed = true;
+			}
+		}
+	}
+	else if (spacewarp)
+	{
+		spacewarp.reset();
+		spacewarp_discontinuity = true;
 	}
 }
 
@@ -1823,6 +2120,7 @@ void scenes::stream::on_xr_event(const xr::event & event)
 	switch (event.header.type)
 	{
 		case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
+			spacewarp_discontinuity = true;
 			if (event.space_changed_pending.referenceSpaceType == XrReferenceSpaceType::XR_REFERENCE_SPACE_TYPE_LOCAL)
 				recenter_requested = true;
 			break;

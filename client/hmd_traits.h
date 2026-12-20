@@ -65,6 +65,14 @@ public:
 	uint32_t late_latch_compositor_margin_us = 0; // time the compositor needs between xrEndFrame and predicted display
 	bool late_latch_adaptive = true;              // grow the safety margin when the runtime skips frames
 	bool boost_thread_priority = false;           // raise the priority of the application, network and decoder threads
+	// Application SpaceWarp (XR_FB_space_warp)
+	bool spacewarp_enabled = true;                // enable XR_FB_space_warp when fps_divider > 1 and runtime supports it
+	uint32_t spacewarp_mv_flip = 2;               // MV calibration bitmask: 1=negX, 2=negY, 4=negZ, 8=xy*0.5, 16=z*2.0, 32=zeroMV; default 2 (+dx, -dy, +dz) verified on Quest 3 Vulkan XR_FB_space_warp (OpenGL +Y up)
+	float spacewarp_const_depth_m = 2.0f;         // Stage 1 constant depth plane distance in meters
+	float spacewarp_near_z = 0.05f;               // Stage 1 depth projection near plane (m)
+	float spacewarp_far_z = 1000.0f;              // Stage 1 depth projection far plane (m)
+	bool spacewarp_allow_cropped_fov = false;     // allow AppSW when eye-tracked FOV cropping is active
+	bool spacewarp_debug_force_skip = false;      // force XR_COMPOSITION_LAYER_SPACE_WARP_INFO_FRAME_SKIP_BIT_FB every frame
 	std::unordered_map<std::string, std::string> override_shader;
 	std::unordered_set<std::string> blacklisted_extensions;
 	std::vector<float> extra_refresh_rates;

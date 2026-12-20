@@ -232,6 +232,19 @@ configuration::configuration()
 			external_gaze.timeout = std::chrono::milliseconds(it->value("timeout-ms", external_gaze.timeout.count()));
 		}
 
+		if (auto it = json.find("external-depth"); it != json.end())
+		{
+			external_depth.enabled = it->value("enabled", external_depth.enabled);
+			external_depth.shm_path = it->value("shm-path", external_depth.shm_path);
+			external_depth.udp_port = it->value("udp-port", external_depth.udp_port);
+			external_depth.max_frame_age = std::chrono::milliseconds(it->value("max-frame-age-ms", external_depth.max_frame_age.count()));
+			external_depth.timeout = std::chrono::milliseconds(it->value("timeout-ms", external_depth.timeout.count()));
+		}
+		if (const char * env_path = std::getenv("WIVRN_DEPTH_SHM_PATH"); env_path and *env_path)
+		{
+			external_depth.shm_path = env_path;
+		}
+
 		if (auto it = json.find("openvr-compat-path"); it != json.end())
 		{
 			if (it->is_null())

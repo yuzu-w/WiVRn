@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WiVRn <wivrn@invalid>
+Date: Sun, 20 Dec 2026 03:30:00 +0900
+Subject: [PATCH] c/multi: add frame predicted hook
+
+Lets the native compositor learn the predicted display time handed to
+non overlay clients, so external producers (SpaceWarp depth) can tag
+their data with the frame it belongs to.
+---
+diff --git a/src/xrt/compositor/multi/comp_multi_compositor.c b/src/xrt/compositor/multi/comp_multi_compositor.c
+index 0dcf90ca6..c9445d3d3 100644
+--- a/src/xrt/compositor/multi/comp_multi_compositor.c
++++ b/src/xrt/compositor/multi/comp_multi_compositor.c
+@@ -517,6 +517,44 @@ multi_compositor_end_session(struct xrt_compositor *xc)
+ 	return XRT_SUCCESS;
+ }
+ 
++static struct os_mutex frame_predicted_hook_lock;
++static bool frame_predicted_hook_lock_init = false;
++static comp_multi_frame_predicted_func_t frame_predicted_hook = NULL;
++static void *frame_predicted_hook_userdata = NULL;
++
++static void
++frame_predicted_hook_ensure_lock(void)
++{
++	// First call happens from the server's single threaded startup
++	if (!frame_predicted_hook_lock_init) {
++		os_mutex_init(&frame_predicted_hook_lock);
++		frame_predicted_hook_lock_init = true;
++	}
++}
++
++void
++comp_multi_set_frame_predicted_hook(comp_multi_frame_predicted_func_t func, void *userdata)
++{
++	frame_predicted_hook_ensure_lock();
++	os_mutex_lock(&frame_predicted_hook_lock);
++	frame_predicted_hook = func;
++	frame_predicted_hook_userdata = userdata;
++	os_mutex_unlock(&frame_predicted_hook_lock);
++}
++
++static void
++call_frame_predicted_hook(struct multi_compositor *mc, int64_t frame_id, int64_t predicted_display_time_ns)
++{
++	if (mc->xsi.is_overlay || !frame_predicted_hook_lock_init) {
++		return;
++	}
++	os_mutex_lock(&frame_predicted_hook_lock);
++	if (frame_predicted_hook != NULL) {
++		frame_predicted_hook(frame_predicted_hook_userdata, frame_id, predicted_display_time_ns);
++	}
++	os_mutex_unlock(&frame_predicted_hook_lock);
++}
++
+ static xrt_result_t
+ multi_compositor_predict_frame(struct xrt_compositor *xc,
+                                int64_t *out_frame_id,
+@@ -541,6 +579,8 @@ multi_compositor_predict_frame(struct xrt_compositor *xc,
+ 
+ 	os_mutex_unlock(&mc->msc->list_and_timing_lock);
+ 
++	call_frame_predicted_hook(mc, *out_frame_id, *out_predicted_display_time_ns);
++
+ 	*out_predicted_gpu_time_ns = 0;
+ 
+ 	return XRT_SUCCESS;
+diff --git a/src/xrt/compositor/multi/comp_multi_interface.h b/src/xrt/compositor/multi/comp_multi_interface.h
+index 376ad0846..c22913882 100644
+--- a/src/xrt/compositor/multi/comp_multi_interface.h
++++ b/src/xrt/compositor/multi/comp_multi_interface.h
+@@ -45,6 +45,21 @@ comp_multi_create_system_compositor(struct xrt_compositor_native *xcn,
+                                     bool do_warm_start,
+                                     struct xrt_system_compositor **out_xsysc);
+ 
++/*!
++ * Called each time a non overlay client gets the predicted display time of a new frame
++ * (xrWaitFrame). The client passes the same time back in xrEndFrame, so it identifies
++ * the frame in the native compositor's layers (xrt_layer_data::timestamp).
++ *
++ * Called with the system compositor's timing lock held: must not block.
++ */
++typedef void (*comp_multi_frame_predicted_func_t)(void *userdata, int64_t frame_id, int64_t predicted_display_time_ns);
++
++/*!
++ * Installs (or removes, with NULL) the frame predicted hook. Thread safe.
++ */
++void
++comp_multi_set_frame_predicted_hook(comp_multi_frame_predicted_func_t func, void *userdata);
++
+ 
+ #ifdef __cplusplus
+ }
+-- 
+2.0
+

@@ -1,0 +1,306 @@
+/*
+ * WiVRn VR streaming
+ * Copyright (C) 2026  WiVRn contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#pragma once
+
+#include "spacewarp_codec.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace wivrn
+{
+
+namespace ext_depth_ipc
+{
+
+inline constexpr uint32_t kShmMagic = 0x31445657u; // "WVD1"
+inline constexpr uint32_t kShmVersion = 1u;
+inline constexpr uint32_t kNumSlots = 4u;
+inline constexpr uint32_t kMaxDim = 512u;
+inline constexpr uint32_t kMaxPixels = kMaxDim * kMaxDim * 2u; // 524,288 uint16_t = 1,048,576 B
+
+inline constexpr uint32_t kUdpMagic = 0x50445657u; // "WVDP"
+inline constexpr uint16_t kUdpVersion = 1u;
+
+enum slot_flags : uint32_t
+{
+	slot_flag_valid = 1u << 0,
+	slot_flag_reversed_z = 1u << 1,
+	slot_flag_infinite_far = 1u << 2,
+	slot_flag_discontinuity = 1u << 3,
+	slot_flag_stereo_spi = 1u << 4,
+	// producer_timestamp_ns holds the echoed server_control_t::app_display_time_ns read when
+	// the frame was submitted: the depth belongs to the application frame with that predicted
+	// display time (xrt_layer_data::timestamp of its projection layer)
+	slot_flag_app_display_time = 1u << 5,
+};
+
+// Server -> Producer control block (64 bytes, written ONLY by WiVRn server)
+struct alignas(64) server_control_t
+{
+	uint32_t magic;
+	uint32_t version;
+	uint32_t total_size;
+	uint32_t server_active;
+	uint16_t requested_width;
+	uint16_t requested_height;
+	uint8_t requested_format;
+	uint8_t requested_precision;
+	uint8_t active_fps_divider;
+	uint8_t reserved0;
+	uint64_t server_frame_id;
+	int64_t server_monotonic_ns;
+	uint32_t server_pid;
+	uint32_t reserved1;
+	// Predicted display time (CLOCK_MONOTONIC ns) of the application's newest frame, written
+	// when xrWaitFrame returns it. Producers echo it (slot_flag_app_display_time).
+	int64_t app_display_time_ns;
+	uint32_t reserved2[2];
+};
+static_assert(sizeof(server_control_t) == 64);
+
+// Producer -> Server directory block (64 bytes, written ONLY by producer)
+struct alignas(64) producer_header_t
+{
+	uint32_t producer_magic;
+	uint32_t producer_version;
+	uint32_t latest_slot; // diagnostic mirror of latest_frame_seq % kNumSlots
+	uint32_t reserved0;
+	uint64_t latest_frame_seq; // authoritative commit word (monotonic >= 1)
+	uint64_t producer_pid;
+	uint32_t reserved1[8];
+};
+static_assert(sizeof(producer_header_t) == 64);
+
+// Per-slot metadata header (64 bytes)
+struct alignas(64) depth_slot_header_t
+{
+	uint32_t state_seq; // seqlock: ODD = writer busy, EVEN (>0) = stable snapshot
+	uint32_t flags;     // bitmask of slot_flags
+	uint64_t frame_seq;
+	int64_t producer_timestamp_ns;
+	uint64_t echoed_server_frame;
+	uint16_t width;
+	uint16_t height;
+	uint8_t depth_format;   // wivrn::spacewarp_depth_format
+	uint8_t precision_bits; // 10..16
+	uint16_t reserved0;
+	float near_z[2];
+	float far_z[2];
+	uint32_t payload_bytes; // 2 * width * height * sizeof(uint16_t)
+	uint32_t reserved1;
+};
+static_assert(sizeof(depth_slot_header_t) == 64);
+
+struct alignas(64) depth_slot_t
+{
+	depth_slot_header_t hdr;
+	// Planar stereo quantized depth: Eye 0 [0..W*H), Eye 1 [W*H..2*W*H)
+	uint16_t pixels[kMaxPixels];
+};
+
+struct external_depth_shm
+{
+	server_control_t server;
+	producer_header_t producer;
+	depth_slot_t slots[kNumSlots];
+};
+
+struct udp_notify_packet
+{
+	uint32_t magic;
+	uint16_t version;
+	uint16_t slot_idx;
+	uint64_t frame_seq;
+	int64_t producer_timestamp_ns;
+};
+static_assert(sizeof(udp_notify_packet) == 24);
+
+} // namespace ext_depth_ipc
+
+// Lock-free shared-memory ring receiver (+ optional loopback UDP ping listener)
+// for external depth producers such as patched Proton/Wine DXVK or mock tools.
+class external_depth_receiver
+{
+public:
+	struct config
+	{
+		std::string shm_path = "/dev/shm/wivrn_ext_depth";
+		int udp_port = 9022; // loopback 127.0.0.1 only; 0 = SHM-only
+		std::chrono::milliseconds max_frame_age{35};
+		std::chrono::milliseconds timeout{200};
+		uint16_t requested_width = 384;
+		uint16_t requested_height = 384;
+		spacewarp_depth_format requested_format = spacewarp_depth_format::d16_log_depth;
+		uint8_t requested_precision = spacewarp_default_precision_bits;
+	};
+
+	struct acquired_frame
+	{
+		uint64_t producer_frame_seq = 0;
+		uint16_t width = 0;
+		uint16_t height = 0;
+		std::array<float, 2> near_z{};
+		std::array<float, 2> far_z{};
+		spacewarp_depth_format depth_format = spacewarp_depth_format::d16_log_depth;
+		uint8_t precision_bits = spacewarp_default_precision_bits;
+		uint8_t flags = 0; // wivrn::spacewarp_flags bitmask
+		bool discontinuity_only = false;
+		std::vector<uint16_t> pixels;
+	};
+
+	enum class acquire_status : uint8_t
+	{
+		ok,
+		no_producer,
+		no_new_frame,
+		stale_or_torn,
+		timed_out,
+	};
+
+	explicit external_depth_receiver(const config & cfg);
+	~external_depth_receiver();
+
+	external_depth_receiver(const external_depth_receiver &) = delete;
+	external_depth_receiver & operator=(const external_depth_receiver &) = delete;
+
+	bool is_ready() const noexcept
+	{
+		return shm != nullptr;
+	}
+
+	bool is_producer_active() const noexcept
+	{
+		return producer_active;
+	}
+
+	void update_server_state(uint64_t server_frame_id, int64_t monotonic_ns, uint8_t fps_divider) noexcept;
+
+	// Application frame pairing (slot_flag_app_display_time producers)
+	// Publishes the predicted display time of the application's new frame. Lock free, any thread.
+	void publish_app_frame(int64_t predicted_display_time_ns) noexcept;
+
+	// True once the producer tagged a frame with the application display time
+	bool tags_app_frames() const noexcept
+	{
+		return tagged_seen.load(std::memory_order_relaxed);
+	}
+
+	// Non-blocking: copies the depth of the application frame with this predicted display
+	// time. no_new_frame: not there yet; stale_or_torn with overwritten: the producer already
+	// published newer frames and this one is gone (or was never captured).
+	acquire_status match_app_frame(int64_t app_display_time_ns, int64_t now_ns, acquired_frame & out, bool & overwritten);
+
+	enum class pairing_outcome : uint8_t
+	{
+		matched,
+		late,        // not there before the deadline
+		overwritten, // newer frames there, not this one
+		other,
+	};
+	void record_pairing(pairing_outcome outcome, int64_t delay_ns) noexcept;
+
+	// Non-blocking lock-free read of the newest unconsumed frame from the SHM ring.
+	acquire_status try_acquire_frame(int64_t now_ns, uint64_t prev_server_frame_id, acquired_frame & out);
+
+	// Acquires the newest unconsumed frame, waiting up to max_wait if an external
+	// producer is active and the current frame has not landed yet. Wakes immediately
+	// on incoming WVDP UDP pings (or polls SHM every 250 us in SHM-only mode).
+	// Returns immediately with zero wait when no external producer is active.
+	acquire_status wait_and_try_acquire_frame(
+	        uint64_t prev_server_frame_id,
+	        std::chrono::microseconds max_wait,
+	        acquired_frame & out);
+
+	// Diagnostics counters (for tests & logging)
+	uint64_t frames_accepted() const noexcept
+	{
+		return accepted_count;
+	}
+	uint64_t frames_rejected() const noexcept
+	{
+		return rejected_count;
+	}
+
+private:
+	config cfg;
+	int shm_fd = -1;
+	ext_depth_ipc::external_depth_shm * shm = nullptr;
+
+	int udp_fd = -1;
+
+	struct alignas(64) slot_rx_stamp
+	{
+		std::atomic<uint64_t> frame_seq{0};
+		std::atomic<int64_t> monotonic_ns{0};
+	};
+	std::array<slot_rx_stamp, ext_depth_ipc::kNumSlots> slot_rx{};
+
+	std::mutex udp_cv_mutex;
+	std::condition_variable udp_cv;
+	uint64_t udp_notify_gen = 0;
+	bool udp_stopping = false;
+
+	std::jthread udp_thread;
+
+	uint64_t last_consumed_seq = 0;
+	uint64_t last_producer_pid = 0;
+	int64_t last_valid_rx_ns = 0;
+	bool producer_active = false;
+	bool force_discontinuity_next = false;
+	uint64_t accepted_count = 0;
+	std::atomic<bool> tagged_seen{false};
+
+	// Checks the producer header (restart, sequence reset); returns false with st set when no
+	// frame can be read
+	bool check_producer(int64_t now_ns, uint64_t & latest_seq, acquire_status & st);
+	// Validates the slot snapshot, copies it into out and updates the consumer state
+	acquire_status copy_slot(uint32_t s, uint32_t s1, const ext_depth_ipc::depth_slot_header_t & hdr, int64_t now_ns, acquired_frame & out);
+	acquire_status check_timeout(int64_t now_ns);
+	acquire_status reject_frame(int64_t now_ns);
+
+	// Application frame pairing diagnostics: delay of matched frames from the commit
+	// (buckets < 1, < 2.5, < 5, < 10, >= 10 ms), late, overwritten
+	std::array<std::atomic<uint32_t>, 5> diag_pair_delay{};
+	std::atomic<uint32_t> diag_pair_late{0};
+	std::atomic<uint32_t> diag_pair_overwritten{0};
+	std::atomic<uint32_t> diag_pair_other{0};
+	std::atomic<uint32_t> diag_app_frames{0};
+
+	// Diagnostics, logged every 5 s by the UDP thread:
+	// lag = prev_server_frame_id - echoed_server_frame of each accepted frame
+	// (bucket 0: < 0, 1..5: lag 0..4, 6: >= 5), and how waits for a new frame ended.
+	std::array<std::atomic<uint32_t>, 7> diag_lag{};
+	std::atomic<uint32_t> diag_wait_immediate{0};
+	std::atomic<uint32_t> diag_wait_ok{0};
+	std::atomic<uint32_t> diag_wait_missed{0};
+	std::atomic<uint64_t> diag_wait_ok_us{0};
+	uint64_t rejected_count = 0;
+
+	void run_udp(std::stop_token stop);
+};
+
+} // namespace wivrn

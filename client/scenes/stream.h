@@ -29,6 +29,7 @@
 #include "scene.h"
 #include "scenes/input_profile.h"
 #include "stream_defoveator.h"
+#include "stream_spacewarp.h"
 #include "utils/thread_safe.h"
 #include "wifi_lock.h"
 #include "wivrn_client.h"
@@ -129,6 +130,29 @@ private:
 	std::array<accumulator_images, decoder_count> decoders; // Locked by decoder_mutex
 
 	std::optional<stream_defoveator> defoveator;
+	std::optional<stream_spacewarp> spacewarp;
+	bool spacewarp_init_failed = false;
+	std::atomic<bool> spacewarp_discontinuity = false;
+
+	// Stage 2 real depth: created in create() when info.space_warp is advertised, before the
+	// network thread starts, destroyed after it is joined (~stream). Fed from the network thread.
+	std::unique_ptr<wivrn::spacewarp_depth_receiver> depth_receiver;
+	// Stage 4b.2 residual motion, same lifetime as depth_receiver
+	std::unique_ptr<wivrn::spacewarp_flow_receiver> flow_receiver;
+	struct
+	{
+		uint32_t real = 0;    // frames rendered with real depth
+		uint32_t marker = 0;  // discontinuity-only markers
+		uint32_t missing = 0; // depth missing/late while the stream was active
+		uint32_t idle = 0;    // no depth stream (Stage 1 constant depth)
+		uint32_t forced = 0;  // spacewarp_force_const_depth
+		// Stage 4b.2 residual motion
+		uint32_t flow_used = 0;     // applied
+		uint32_t flow_missing = 0;  // real depth but no residual for this frame (none sent, late or lost)
+		uint32_t flow_mismatch = 0; // residual relative to another previous frame
+		uint32_t flow_off = 0;      // debug.wivrn.spacewarp_residual = 0
+		XrTime last_log = 0;
+	} spacewarp_depth_stats;
 
 	vk::raii::Fence fence = nullptr;
 	vk::raii::CommandBuffer command_buffer = nullptr;
@@ -230,9 +254,6 @@ private:
 
 	// Keep a reference to the resources needed to blit the images until vkWaitForFences
 	std::array<std::shared_ptr<wivrn::shard_accumulator::blit_handle>, decoder_count> current_blit_handles;
-	// Foveation parameters of the last displayed frame, used to size the swapchain
-	// before the frame is selected when late_frame_selection is enabled
-	std::optional<std::array<wivrn::to_headset::foveation_parameter, view_count>> last_foveation;
 
 	XrTime running_application_req = 0;
 	thread_safe<to_headset::running_applications> running_applications;
@@ -270,6 +291,8 @@ public:
 	void operator()(to_headset::handshake &&) {};
 	void operator()(to_headset::server_message &&);
 	void operator()(to_headset::video_stream_data_shard &&);
+	void operator()(to_headset::spacewarp_data_shard &&);
+	void operator()(to_headset::spacewarp_flow_shard &&);
 	void operator()(to_headset::haptics &&);
 	void operator()(to_headset::timesync_query &&);
 	void operator()(to_headset::tracking_control &&);
@@ -316,6 +339,7 @@ private:
 	void setup(const to_headset::video_stream_description &);
 	void setup_reprojection_swapchain(uint32_t width, uint32_t height, bool foveation);
 	void ensure_swapchain(bool cropped, uint32_t width, uint32_t height);
+	void ensure_spacewarp(bool enable);
 
 	vk::raii::QueryPool query_pool = nullptr;
 	bool query_pool_filled = false;
@@ -353,11 +377,15 @@ private:
 		static constexpr int stats_window = 180; // frames, 2s at 90Hz
 		static constexpr int panic_window = 10;  // frames
 		static constexpr int calm_windows_min = 5;
-		static constexpr int calm_windows_max = 300; // 10 minutes, the probing frequency decays geometrically
+		static constexpr int calm_windows_max = 10; // 20s, the probing frequency decays geometrically
+		// Frames during which rejected slots are ignored after an increase: the
+		// runtime (Phase Sync) needs a few frames to follow the new wake up time,
+		// counting them made the panic path overshoot to extra_safety_max
+		static constexpr int settle_frames_after_increase = 45; // 0.5s at 90Hz
 		static constexpr int warmup_frames = 450;    // 5s, the decoders and the runtime are not settled yet
 		static constexpr XrDuration extra_safety_step_up = 500'000;
 		static constexpr XrDuration extra_safety_step_panic = 1'000'000;
-		static constexpr XrDuration extra_safety_step_down = 200'000;
+		static constexpr XrDuration extra_safety_step_down = 500'000;
 		static constexpr XrDuration extra_safety_initial = 2'000'000; // avoids the initial ramp up at half the frame rate
 		static constexpr XrDuration extra_safety_max = 8'000'000;
 		static constexpr float skip_ratio_high = 0.05;
@@ -376,6 +404,8 @@ private:
 
 		XrDuration sleep_duration = 0;                  // last sleep, ns
 		XrDuration extra_safety = extra_safety_initial; // adaptive safety margin on top of hmd_traits, ns
+		XrDuration extra_safety_cap = extra_safety_max; // debug.wivrn.late_latch_extra_safety_max (us), ns
+		int settle_frames = 0;                          // remaining frames whose rejections are not counted
 		XrTime target_display_time = 0;                 // vsync targeted by the last sleep, 0 if none
 		bool slot_rejected = false;                     // xrWaitFrame returned a later display time than targeted
 		int window_rejected = 0;
@@ -412,6 +442,11 @@ private:
 		int frames = 0;
 	} pipeline;
 	bool last_should_render = false;
+	uint32_t active_fps_divider = 1;
+	uint32_t runtime_half_rate_streak = 0;
+	bool last_runtime_throttled = false;
+	uint32_t sync_fps_divider();
+	void reset_late_latch();
 	void late_latch_begin_frame(const XrFrameState & frame_state);
 	void late_latch_end_frame(bool repeated_frame, bool skipped_frame);
 

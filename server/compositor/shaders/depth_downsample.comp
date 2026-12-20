@@ -1,0 +1,140 @@
+/*
+ * WiVRn VR streaming
+ * Copyright (C) 2026  WiVRn contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_depth[2];
+layout(set = 0, binding = 1, std430) writeonly restrict buffer DepthOut
+{
+	uint packed_u16[];
+} out_buf;
+
+// Total size: 112 bytes (<= guaranteed 128-byte Vulkan push constant limit)
+layout(push_constant) uniform Params
+{
+	// Per-eye positive source pixel rect: (offset_x, offset_y, extent_w, extent_h)
+	ivec4 src_rect[2];
+	// Per-eye depth unmapping: (min_depth, inv_depth_span, inv_z0, inv_z1)
+	vec4 depth_range[2];
+	// Per-eye output clip mapping: (out_near_z, inv_log2_far_over_near, out_far_z, 0.0)
+	vec4 log_params[2];
+	// (dst_w [even], dst_h, precision_max [(1<<B)-1], flags_bitmask)
+	// flags_bitmask:
+	//   bit 0: flip_y_eye0 (layer.flip_y ^ (orig_extent_h[0] < 0))
+	//   bit 1: reversed_z_eye0
+	//   bit 2: reversed_z_eye1
+	//   bit 3: nearest_only (0 = foreground-preserving min linear depth, 1 = center texel)
+	//   bit 4: standard_z_output (0 = d16_log_depth, 1 = d16_unorm_standard)
+	//   bit 5: flip_y_eye1 (layer.flip_y ^ (orig_extent_h[1] < 0))
+	//   bit 6: flip_x_eye0 (orig_extent_w[0] < 0)
+	//   bit 7: flip_x_eye1 (orig_extent_w[1] < 0)
+	uvec4 dims;
+} pc;
+
+uint sample_quantized(uint ix, uint iy, uint eye)
+{
+	ivec4 rect = pc.src_rect[eye];
+	uint dst_w = pc.dims.x;
+	uint dst_h = pc.dims.y;
+	uint flags = pc.dims.w;
+
+	bool flip_y = (flags & (eye == 0u ? (1u << 0) : (1u << 5))) != 0u;
+	bool flip_x = (flags & (eye == 0u ? (1u << 6) : (1u << 7))) != 0u;
+	bool reversed_z = (flags & (eye == 0u ? (1u << 1) : (1u << 2))) != 0u;
+	bool nearest_only = (flags & (1u << 3)) != 0u;
+	bool std_z_out = (flags & (1u << 4)) != 0u;
+
+	uint src_ix = flip_x ? (dst_w - 1u - ix) : ix;
+	uint src_iy = flip_y ? (dst_h - 1u - iy) : iy;
+
+	int x0 = rect.x + int((src_ix * uint(rect.z)) / dst_w);
+	int x1 = rect.x + int(((src_ix + 1u) * uint(rect.z)) / dst_w);
+	int y0 = rect.y + int((src_iy * uint(rect.w)) / dst_h);
+	int y1 = rect.y + int(((src_iy + 1u) * uint(rect.w)) / dst_h);
+
+	int xmax = rect.x + rect.z - 1;
+	int ymax = rect.y + rect.w - 1;
+	x0 = clamp(x0, rect.x, xmax);
+	y0 = clamp(y0, rect.y, ymax);
+	x1 = clamp(max(x1, x0 + 1), rect.x + 1, rect.x + rect.z);
+	y1 = clamp(max(y1, y0 + 1), rect.y + 1, rect.y + rect.w);
+
+	float d_best;
+	if (nearest_only)
+	{
+		int cx = (x0 + x1 - 1) / 2;
+		int cy = (y0 + y1 - 1) / 2;
+		d_best = texelFetch(src_depth[eye], ivec2(cx, cy), 0).r;
+	}
+	else
+	{
+		// Bounded up to 4x4 strided footprint (matches foveation.comp MAX_SAMPLES = 4)
+		int xstep = max((x1 - x0 + 3) / 4, 1);
+		int ystep = max((y1 - y0 + 3) / 4, 1);
+		d_best = reversed_z ? 0.0 : 1.0;
+		for (int sy = y0; sy < y1; sy += ystep)
+		{
+			for (int sx = x0; sx < x1; sx += xstep)
+			{
+				float d = texelFetch(src_depth[eye], ivec2(sx, sy), 0).r;
+				d_best = reversed_z ? max(d_best, d) : min(d_best, d);
+			}
+		}
+	}
+
+	vec4 dr = pc.depth_range[eye];
+	float d_norm = clamp((d_best - dr.x) * dr.y, 0.0, 1.0);
+	float inv_z = mix(dr.z, dr.w, d_norm);
+	float z = 1.0 / max(inv_z, 1e-7);
+
+	vec4 lp = pc.log_params[eye];
+	float u;
+	if (std_z_out)
+	{
+		u = clamp((lp.z * (z - lp.x)) / (z * (lp.z - lp.x)), 0.0, 1.0);
+	}
+	else
+	{
+		u = clamp(log2(max(z / lp.x, 1.0)) * lp.y, 0.0, 1.0);
+	}
+
+	float qmax = float(pc.dims.z);
+	return uint(clamp(round(u * qmax), 0.0, qmax));
+}
+
+void main()
+{
+	uint pair_x = gl_GlobalInvocationID.x;
+	uint iy = gl_GlobalInvocationID.y;
+	uint eye = gl_GlobalInvocationID.z;
+
+	uint dst_w = pc.dims.x;
+	uint dst_h = pc.dims.y;
+	uint ix_even = pair_x * 2u;
+	uint ix_odd = ix_even + 1u;
+	if (ix_odd >= dst_w || iy >= dst_h || eye >= 2u)
+		return;
+
+	uint q_even = sample_quantized(ix_even, iy, eye);
+	uint q_odd = sample_quantized(ix_odd, iy, eye);
+
+	uint out_idx = (eye * dst_h + iy) * (dst_w >> 1) + pair_x;
+	out_buf.packed_u16[out_idx] = (q_even & 0xFFFFu) | ((q_odd & 0xFFFFu) << 16);
+}

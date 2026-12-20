@@ -20,6 +20,7 @@
 #pragma once
 
 #include "utils/strings.h"
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -76,6 +77,26 @@ inline std::optional<uint32_t> env(std::string_view name)
 	catch (std::exception & e)
 	{
 		spdlog::warn("failed to parse {} (value: {}: {}", name, *value, e.what());
+		return std::nullopt;
+	}
+}
+
+template <>
+inline std::optional<float> env(std::string_view name)
+{
+	const auto value = env<std::string>(name);
+	if (not value)
+		return std::nullopt;
+	try
+	{
+		const float parsed = std::stof(*value);
+		if (not std::isfinite(parsed))
+			return std::nullopt;
+		return parsed;
+	}
+	catch (std::exception & e)
+	{
+		spdlog::warn("failed to parse {} (value: {}): {}", name, *value, e.what());
 		return std::nullopt;
 	}
 }

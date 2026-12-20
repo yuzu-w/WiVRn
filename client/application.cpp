@@ -1404,6 +1404,7 @@ void application::initialize()
 	        XR_FB_FOVEATION_VULKAN_EXTENSION_NAME,
 	        XR_FB_PASSTHROUGH_EXTENSION_NAME,
 	        XR_FB_SCENE_EXTENSION_NAME,
+	        XR_FB_SPACE_WARP_EXTENSION_NAME,
 	        XR_FB_SPATIAL_ENTITY_EXTENSION_NAME,
 	        XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME,
 	        XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME,
@@ -1488,6 +1489,18 @@ void application::initialize()
 	{
 		spdlog::info("    OpenXR post-processing extension support: true");
 		openxr_post_processing_supported = true;
+	}
+
+	if (xr_system_id.space_warp_supported())
+	{
+		const auto sw_extent = xr_system_id.space_warp_recommended_extent();
+		spdlog::info("    SpaceWarp (XR_FB_space_warp) support: true (recommended {}x{})",
+		             sw_extent.width,
+		             sw_extent.height);
+	}
+	else
+	{
+		spdlog::info("    SpaceWarp (XR_FB_space_warp) support: false");
 	}
 
 	switch (xr_system_id.passthrough_supported())

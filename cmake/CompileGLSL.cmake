@@ -21,7 +21,7 @@ function(compile_glsl_aux shader_stage shader_name glsl_filename output target_e
 
     add_custom_command(
         OUTPUT "${SPV_FILE}-nopt"
-        COMMAND Vulkan::glslangValidator -V --target-env ${target_env} -S ${shader_stage} -D${shader_stage_upper}_SHADER ${glsl_filename} ${SHADER_FLAGS} -o "${SPV_FILE}-nopt" --depfile "${SPV_FILE}.d"
+        COMMAND Vulkan::glslangValidator -V --target-env ${target_env} -S ${shader_stage} -D${shader_stage_upper}_SHADER ${ARGN} ${glsl_filename} ${SHADER_FLAGS} -o "${SPV_FILE}-nopt" --depfile "${SPV_FILE}.d"
         DEPENDS "${glsl_filename}"
         DEPFILE "${SPV_FILE}.d"
         VERBATIM
@@ -94,7 +94,14 @@ extern const std::map<std::string, std::vector<uint32_t>> shaders = {
 ")
 
     foreach(in_file IN LISTS _args_SHADERS)
-        if (in_file MATCHES "\.\(vert|frag|tesc|tese|geom|comp\)\(\.glsl\)?$")
+        if (in_file MATCHES "\.hlsl$")
+            # HLSL compute shaders (FidelityFX), entry point CS. Register spaces are mapped to
+            # bindings: b# -> #, t# -> 16 + #, u# -> 32 + #
+            cmake_path(GET in_file STEM LAST_ONLY shader_name)
+            cmake_path(GET in_file PARENT_PATH _hlsl_dir)
+            compile_glsl_aux(comp ${shader_name} ${in_file} ${OUTPUT} ${_args_TARGET_ENV}
+                -D -e CS --stb 16 --sib 32 -DFFX_GPU=1 -DFFX_HLSL=1 -I${_hlsl_dir}/gpu)
+        elseif (in_file MATCHES "\.\(vert|frag|tesc|tese|geom|comp\)\(\.glsl\)?$")
             set(shader_stage ${CMAKE_MATCH_1})
             cmake_path(GET in_file STEM LAST_ONLY shader_name)
             compile_glsl_aux(${shader_stage} ${shader_name} ${in_file} ${OUTPUT} ${_args_TARGET_ENV})

@@ -24,6 +24,7 @@
 #include "compositor/compositor.h"
 #include "external_gaze.h"
 #include "inplace_vector.hpp"
+#include "spacewarp_sharding.h"
 #include "tracking_control.h"
 #include "utils/thread_safe.h"
 #include "wivrn_android_face_tracker.h"
@@ -106,6 +107,10 @@ class wivrn_session : public xrt_system_devices
 	beman::inplace_vector::inplace_vector<wivrn_generic_tracker, from_headset::htc_body::max_tracked_poses> generic_trackers;
 	std::optional<wivrn_uinput> uinput_handler;
 	std::optional<external_gaze_receiver> external_gaze;
+
+	// SpaceWarp depth streaming state (guarded by spacewarp_mutex)
+	std::mutex spacewarp_mutex;
+	std::optional<spacewarp_dims> spacewarp_active_dims;
 	bool gamepad_connected = false; // network thread only
 
 	clock_offset_estimator offset_est;
@@ -233,6 +238,9 @@ public:
 
 	void set_foveated_size(uint32_t width, uint32_t height);
 
+	// Stage 4b.2: residual motion shards, runs on the residual_flow worker thread
+	void send_spacewarp_flow(const encoded_flow_frame &);
+
 private:
 	void run_net(std::stop_token stop);
 	void run_worker(std::stop_token stop);
@@ -245,6 +253,11 @@ private:
 	void stop_application(std::optional<uint32_t> id, int64_t timeout_ns);
 
 	void update_client_states(bool visible, bool focused);
+
+	// Enables/disables SpaceWarp depth capture according to fps_divider and headset_info.space_warp
+	void update_spacewarp_depth(uint32_t fps_divider);
+	// depth_sink_fn: runs on depth_capture's sender thread
+	void send_spacewarp_depth(const encoded_depth_frame &);
 	void poll_session_loss();
 
 	// checks if a headset is usable with this session
