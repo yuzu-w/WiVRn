@@ -168,6 +168,18 @@ spacewarp_depth_receiver::header_kind spacewarp_depth_receiver::classify_header(
 		}
 	}
 
+	if (h.residual_mv)
+	{
+		const auto & mv = *h.residual_mv;
+		size_t expected_samples = 0;
+		if (not spacewarp_validate_mv_bboxes(mv.bbox, mv.width, mv.height, expected_samples) or
+		    expected_samples == 0 or
+		    mv.uncompressed_size != expected_samples * sizeof(int16_t) or
+		    mv.compressed_size == 0 or
+		    not std::isfinite(mv.max_abs_ndc) or mv.max_abs_ndc <= 0.0f or mv.max_abs_ndc > 16.0f)
+			return header_kind::invalid;
+	}
+
 	return header_kind::normal;
 }
 
@@ -337,6 +349,8 @@ void spacewarp_depth_receiver::push_shard(shard_t && shard)
 					marker->app_delta.reset();
 					marker->hands = {};
 					marker->overlays.clear();
+					marker->has_residual_mv = false;
+					marker->mv_pixels.clear();
 					mark_finished(frame_idx);
 					clear_slot(*slot);
 					break;
@@ -478,11 +492,29 @@ void spacewarp_depth_receiver::decode(decode_job & job)
 		compressed = compressed_scratch;
 	}
 
+	std::span<const uint8_t> depth_compressed = compressed;
+	std::span<const uint8_t> mv_compressed{};
+	if (h.residual_mv)
+	{
+		if (h.residual_mv->compressed_size >= compressed.size())
+		{
+			bump(counters.frames_decode_failed);
+			spdlog::warn("SpaceWarp depth: frame {} residual_mv compressed_size {} >= payload {}",
+			             job.frame_idx,
+			             h.residual_mv->compressed_size,
+			             compressed.size());
+			return;
+		}
+		const size_t depth_bytes = compressed.size() - h.residual_mv->compressed_size;
+		depth_compressed = compressed.subspan(0, depth_bytes);
+		mv_compressed = compressed.subspan(depth_bytes, h.residual_mv->compressed_size);
+	}
+
 	auto frame = acquire_pool_frame();
 	const int64_t decode_start_ns = steady_now_ns();
 	if (not spacewarp_decode_depth(
 	            codec,
-	            compressed,
+	            depth_compressed,
 	            h.uncompressed_size,
 	            h.width,
 	            h.height,
@@ -492,8 +524,35 @@ void spacewarp_depth_receiver::decode(decode_job & job)
 	            frame->pixels))
 	{
 		bump(counters.frames_decode_failed);
-		spdlog::warn("SpaceWarp depth: failed to decode frame {} ({}x{}, {} B compressed)", job.frame_idx, h.width, h.height, compressed.size());
+		spdlog::warn("SpaceWarp depth: failed to decode frame {} ({}x{}, {} B compressed)", job.frame_idx, h.width, h.height, depth_compressed.size());
 		return;
+	}
+
+	frame->has_residual_mv = false;
+	frame->mv_width = 0;
+	frame->mv_height = 0;
+	frame->mv_bbox = {};
+	frame->mv_max_abs_ndc = 2.0f;
+	frame->mv_pixels.clear();
+	if (h.residual_mv and not mv_compressed.empty())
+	{
+		const auto & mv = *h.residual_mv;
+		if (spacewarp_decode_residual_mv(codec, mv_compressed, mv.uncompressed_size, h.compression, frame->mv_pixels) and
+		    frame->mv_pixels.size() * sizeof(int16_t) == mv.uncompressed_size)
+		{
+			frame->has_residual_mv = true;
+			frame->mv_width = mv.width;
+			frame->mv_height = mv.height;
+			frame->mv_bbox = mv.bbox;
+			frame->mv_max_abs_ndc = mv.max_abs_ndc;
+		}
+		else
+		{
+			frame->mv_pixels.clear();
+			spdlog::warn("SpaceWarp depth: frame {} residual MV decode failed ({} B), falling back to static depth MV",
+			             job.frame_idx,
+			             mv_compressed.size());
+		}
 	}
 	const int64_t decode_elapsed_ns = steady_now_ns() - decode_start_ns;
 
@@ -504,7 +563,7 @@ void spacewarp_depth_receiver::decode(decode_job & job)
 	frame->far_z = h.far_z;
 	frame->depth_format = h.depth_format;
 	frame->precision_bits = h.precision_bits;
-	frame->flags = h.flags;
+	frame->flags = frame->has_residual_mv ? h.flags : uint8_t(h.flags & ~spacewarp_mv_flags);
 	frame->valid = true;
 	frame->app_delta = h.app_delta;
 	frame->hands = h.hands;
@@ -516,12 +575,13 @@ void spacewarp_depth_receiver::decode(decode_job & job)
 	publish(std::move(frame));
 }
 
-void spacewarp_depth_receiver::publish(std::shared_ptr<const decoded_depth_frame> frame)
+void spacewarp_depth_receiver::publish(std::shared_ptr<decoded_depth_frame> frame)
 {
 	std::lock_guard lock(ring_mutex);
 	auto & entry = ring[frame->frame_idx % decoded_ring_size];
 	if (entry and entry->frame_idx > frame->frame_idx)
 		return; // a newer frame already took this slot
+	frame->ready_at = std::chrono::steady_clock::now();
 	entry = std::move(frame);
 }
 

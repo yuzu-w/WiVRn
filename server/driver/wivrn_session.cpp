@@ -624,11 +624,14 @@ void wivrn_session::update_spacewarp_depth(uint32_t fps_divider)
 		        wanted->width,
 		        wanted->height,
 		        [this](const encoded_depth_frame & f) { send_spacewarp_depth(f); });
+		compositor.set_spacewarp_flow_sink(
+		        [this](const encoded_flow_frame & f) { send_spacewarp_flow(f); });
 		spacewarp_active_dims = wanted;
 	}
 	catch (const std::exception & e)
 	{
 		U_LOG_E("SpaceWarp: failed to configure depth capture: %s", e.what());
+		compositor.set_spacewarp_flow_sink({});
 		compositor.disable_spacewarp_depth();
 		spacewarp_active_dims.reset();
 	}
@@ -657,6 +660,29 @@ void wivrn_session::send_spacewarp_depth(const encoded_depth_frame & frame)
 
 	if (shards == 0)
 		U_LOG_W("SpaceWarp: dropped depth frame %lu (%zu bytes compressed)",
+		        static_cast<unsigned long>(frame.frame_idx),
+		        frame.compressed_payload.size());
+}
+
+void wivrn_session::send_spacewarp_flow(const encoded_flow_frame & frame)
+{
+	// Same threading rules as send_spacewarp_depth.
+	const size_t max_payload = connection->has_stream()
+	                                   ? to_headset::spacewarp_flow_shard::max_payload_size
+	                                   : std::numeric_limits<uint32_t>::max();
+
+	const size_t shards = spacewarp_emit_flow_shards(frame, max_payload, [&](to_headset::spacewarp_flow_shard && shard) {
+		try
+		{
+			connection->send_stream(std::move(shard));
+		}
+		catch (...)
+		{
+		}
+	});
+
+	if (shards == 0)
+		U_LOG_W("SpaceWarp: dropped flow frame %lu (%zu bytes compressed)",
 		        static_cast<unsigned long>(frame.frame_idx),
 		        frame.compressed_payload.size());
 }

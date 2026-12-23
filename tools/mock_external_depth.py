@@ -21,13 +21,16 @@ import sys
 import time
 
 SHM_MAGIC = 0x31445657  # "WVD1"
-SHM_VERSION = 2
+SHM_VERSION = 3
 NUM_SLOTS = 4
 MAX_DIM = 512
 MAX_PIXELS = MAX_DIM * MAX_DIM * 2
-SLOT_HDR_SIZE = 192
+MAX_MV_SAMPLES = MAX_DIM * MAX_DIM * 2
+SLOT_HDR_SIZE = 256
 SLOT_PAYLOAD_SIZE = MAX_PIXELS * 2
-SLOT_STRIDE = SLOT_HDR_SIZE + SLOT_PAYLOAD_SIZE
+SLOT_MV_PAYLOAD_SIZE = MAX_MV_SAMPLES * 4
+SLOT_MV_OFFSET = SLOT_HDR_SIZE + SLOT_PAYLOAD_SIZE
+SLOT_STRIDE = SLOT_HDR_SIZE + SLOT_PAYLOAD_SIZE + SLOT_MV_PAYLOAD_SIZE
 SERVER_CTRL_OFFSET = 0
 PRODUCER_HDR_OFFSET = 64
 SLOTS_OFFSET = 128
@@ -41,19 +44,22 @@ SLOT_FLAG_INFINITE_FAR = 1 << 2
 SLOT_FLAG_DISCONTINUITY = 1 << 3
 SLOT_FLAG_CAMERA_POSE = 1 << 6
 SLOT_FLAG_DETECTED_CLIP_Z = 1 << 7
+SLOT_FLAG_HAS_RESIDUAL_MV = 1 << 8
 
 POSE_FLAG_VERIFIED_BY_VP = 1 << 0
 POSE_FLAG_LEFT_HANDED_WORLD = 1 << 1
 
 SERVER_CTRL_FMT = "<IIIIHHBBBBQqI5I"
 PRODUCER_HDR_FMT = "<IIIIQQ8I"
-SLOT_HDR_FMT = "<IIQqQHHBBH2f2fII24fIf2f2f2I"
+SLOT_HDR_FMT = "<IIQqQHHBBH2f2fII24fIf2f2fII8HHHfII8I"
 UDP_PKT_FMT = "<IHHQq"
 
 assert struct.calcsize(SERVER_CTRL_FMT) == 64
 assert struct.calcsize(PRODUCER_HDR_FMT) == 64
-assert struct.calcsize(SLOT_HDR_FMT) == 192
+assert struct.calcsize(SLOT_HDR_FMT) == 256
 assert struct.calcsize(UDP_PKT_FMT) == 24
+assert SLOT_STRIDE == 3145984
+assert EXPECTED_SHM_SIZE == 12584064
 
 
 def quantize_log_depth(z: float, near_z: float, far_z: float, precision_bits: int) -> int:
@@ -155,6 +161,55 @@ def synthesize_stereo_depth(
     return buf.tobytes()
 
 
+def synthesize_avatar_residual_mv(
+    width: int,
+    height: int,
+    phase: float,
+    max_abs_ndc: float = 2.0,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], bytes]:
+    """Synthesizes per-eye tight-bbox residual MV (WVD1 v3 sentinel encoding)."""
+    cx_norm = 0.5 + 0.12 * math.sin(phase)
+    cy_norm = 0.5 + 0.08 * math.cos(phase * 0.7)
+    dx_ndc = 0.12 * 0.08 * 2.0 * math.cos(phase)
+    dy_ndc = -0.08 * 0.056 * 2.0 * math.sin(phase * 0.7)
+    qx = max(-32767, min(32767, int(round(dx_ndc / max_abs_ndc * 32767.0))))
+    qy = max(-32767, min(32767, int(round(dy_ndc / max_abs_ndc * 32767.0))))
+    if qx == 0 and qy == 0:
+        qx, qy = -32768, -32768
+
+    bboxes: list[tuple[int, int, int, int]] = []
+    out = array.array("h")
+    for eye in range(2):
+        disp_near = (0.032 / 1.2) * (1.0 if eye == 0 else -1.0)
+        x0 = max(0, min(width, int((cx_norm - 0.12 + disp_near) * width)))
+        x1 = max(0, min(width, int((cx_norm + 0.12 + disp_near) * width)))
+        y0 = max(0, min(height, int((cy_norm - 0.12) * height)))
+        y1 = max(0, min(height, int((cy_norm + 0.12) * height)))
+        if x0 >= x1 or y0 >= y1:
+            bboxes.append((0, 0, 0, 0))
+            continue
+        bboxes.append((x0, y0, x1, y1))
+        bw = x1 - x0
+        bh = y1 - y0
+        for row in range(bh):
+            for col in range(bw):
+                if row == 0 and col == 0:
+                    # Corner static pixel
+                    out.append(0)
+                    out.append(0)
+                elif row == bh - 1 and col == bw - 1:
+                    # Stationary avatar sentinel (-32768, -32768)
+                    out.append(-32768)
+                    out.append(-32768)
+                else:
+                    out.append(qx)
+                    out.append(qy)
+
+    if sys.byteorder != "little":
+        out.byteswap()
+    return bboxes[0], bboxes[1], out.tobytes()
+
+
 def write_slot(
     mm: mmap.mmap,
     frame_seq: int,
@@ -171,6 +226,12 @@ def write_slot(
     ipd_world: float = 0.0,
     detected_near_z: tuple[float, float] = (0.0, 0.0),
     detected_far_z: tuple[float, float] = (0.0, 0.0),
+    mv_bbox0: tuple[int, int, int, int] = (0, 0, 0, 0),
+    mv_bbox1: tuple[int, int, int, int] = (0, 0, 0, 0),
+    mv_payload: bytes = b"",
+    mv_max_abs_ndc: float = 2.0,
+    mv_avatar_draws: int = 0,
+    mv_skipped_draws: int = 0,
 ) -> tuple[int, int]:
     slot_idx = frame_seq % NUM_SLOTS
     slot_off = SLOTS_OFFSET + slot_idx * SLOT_STRIDE
@@ -183,8 +244,12 @@ def write_slot(
     now_ns = time.monotonic_ns()
     if payload:
         mm[slot_off + SLOT_HDR_SIZE : slot_off + SLOT_HDR_SIZE + len(payload)] = payload
+    if mv_payload:
+        mm[slot_off + SLOT_MV_OFFSET : slot_off + SLOT_MV_OFFSET + len(mv_payload)] = mv_payload
 
     vm = view_matrices if view_matrices is not None else (0.0,) * 24
+    mv_w = width if mv_payload else 0
+    mv_h = height if mv_payload else 0
 
     # Write rest of slot header (keeping state_seq odd until payload copy finishes)
     hdr_bytes = struct.pack(
@@ -212,8 +277,16 @@ def write_slot(
         detected_near_z[1],
         detected_far_z[0],
         detected_far_z[1],
-        0,
-        0,
+        0,  # mv_flags
+        len(mv_payload),
+        *mv_bbox0,
+        *mv_bbox1,
+        mv_w,
+        mv_h,
+        mv_max_abs_ndc,
+        mv_avatar_draws,
+        mv_skipped_draws,
+        0, 0, 0, 0, 0, 0, 0, 0,
     )
     mm[slot_off + 4 : slot_off + SLOT_HDR_SIZE] = hdr_bytes[4:]
 
@@ -242,6 +315,7 @@ def main() -> int:
     parser.add_argument("--far-z", type=float, default=1000.0)
     parser.add_argument("--drop-every", type=int, default=0, help="Send discontinuity-only frame every N frames")
     parser.add_argument("--camera-pose", action="store_true", help="Emit stereo LH-world to RH-view camera matrices")
+    parser.add_argument("--avatar-mv", action="store_true", help="Emit WVD1 v3 sparse per-eye-bbox residual avatar MV")
     parser.add_argument("--ignore-inactive", action="store_true", help="Write even if server_active == 0")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
@@ -333,6 +407,16 @@ def main() -> int:
                     detected_far_z = (args.far_z, args.far_z)
                     flags |= SLOT_FLAG_CAMERA_POSE | SLOT_FLAG_DETECTED_CLIP_Z
 
+                mv_bbox0 = (0, 0, 0, 0)
+                mv_bbox1 = (0, 0, 0, 0)
+                mv_payload = b""
+                mv_draws = 0
+                if not discontinuity and args.avatar_mv:
+                    mv_bbox0, mv_bbox1, mv_payload = synthesize_avatar_residual_mv(width, height, sent * 0.08)
+                    if mv_payload:
+                        flags |= SLOT_FLAG_HAS_RESIDUAL_MV
+                        mv_draws = 12
+
                 slot_idx, ts_ns = write_slot(
                     mm,
                     frame_seq,
@@ -349,6 +433,10 @@ def main() -> int:
                     ipd_world=ipd_world,
                     detected_near_z=detected_near_z,
                     detected_far_z=detected_far_z,
+                    mv_bbox0=mv_bbox0,
+                    mv_bbox1=mv_bbox1,
+                    mv_payload=mv_payload,
+                    mv_avatar_draws=mv_draws,
                 )
 
                 if sock is not None:

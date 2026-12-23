@@ -27,8 +27,10 @@
 #include "depth_capture.h"
 #include "driver/external_depth.h"
 #include "driver/spacewarp_app_delta.h"
+#include "driver/spacewarp_sharding.h"
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include "encoder/encoder_settings.h"
 #include "foveation.h"
 #include "layer_squasher.h"
@@ -49,6 +51,9 @@ namespace wivrn
 
 class wivrn_session;
 class video_encoder;
+#ifdef WIVRN_USE_NCNN_FLOW
+namespace flow { class capture; }
+#endif
 
 class compositor : public comp_base
 {
@@ -103,6 +108,9 @@ private:
 
 	layer_squasher squasher;
 	wivrn::foveation foveation;
+#ifdef WIVRN_USE_NCNN_FLOW
+	std::unique_ptr<flow::capture> flow_capture;
+#endif
 
 	enum class depth_source_kind : uint8_t
 	{
@@ -258,6 +266,7 @@ public:
 	// Configures/enables SpaceWarp depth capture & optional Stage 3 external depth IPC sidecar.
 	void configure_spacewarp_depth(uint16_t width, uint16_t height, depth_sink_fn sink = {});
 	void set_depth_sink(depth_sink_fn sink);
+	void set_spacewarp_flow_sink(std::function<void(const encoded_flow_frame &)> sink);
 	// Stops SpaceWarp depth capture and joins its sender thread (outside depth_mutex).
 	// When WIVRN_FORCE_DEPTH_CAPTURE=1 the capture is kept for profiling and only the sink is cleared,
 	// unless even_if_forced is set (session teardown).

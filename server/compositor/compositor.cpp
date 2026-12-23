@@ -20,6 +20,9 @@
 // Copyright 2025-2026, NVIDIA CORPORATION.
 
 #include "compositor.h"
+#ifdef WIVRN_USE_NCNN_FLOW
+#include "flow_capture.h"
+#endif
 
 // Monado includes
 #include "driver/xrt_cast.h"
@@ -446,7 +449,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	cmd_pool.reset();
 	cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 
-	cmd.resetQueryPool(*query_pool, 0, 3);
+	cmd.resetQueryPool(*query_pool, 0, 4);
 	cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, *query_pool, 0);
 
 	bool flip_y = false;
@@ -459,9 +462,10 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	beman::inplace_vector::inplace_vector<vk::ImageMemoryBarrier2, 3> image_barriers;
 
 	// Check if we can pass a layer directly to foveation
-	if (layer_accum.layer_count == 1 and
-	    (layer_accum.layers[0].data.type == XRT_LAYER_PROJECTION or
-	     layer_accum.layers[0].data.type == XRT_LAYER_PROJECTION_DEPTH))
+	const bool direct = layer_accum.layer_count == 1 and
+	                    (layer_accum.layers[0].data.type == XRT_LAYER_PROJECTION or
+	                     layer_accum.layers[0].data.type == XRT_LAYER_PROJECTION_DEPTH);
+	if (direct)
 	{
 		const auto & layer = layer_accum.layers[0];
 		for (int view = 0; view < 2; ++view)
@@ -560,6 +564,34 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 1);
 
+	// Application frame shown by this commit: its projection layer carries the predicted display
+	// time the application got from xrWaitFrame
+	int64_t app_display_time_ns = 0;
+	for (const auto & layer: std::span(layer_accum.layers, layer_accum.layer_count))
+		if (layer.data.type == XRT_LAYER_PROJECTION or layer.data.type == XRT_LAYER_PROJECTION_DEPTH)
+		{
+			app_display_time_ns = layer.data.timestamp;
+			break;
+		}
+
+	// Capture while the source swapchains are still pinned. Publish the slot
+	// after the existing timeline wait, never wait for the flow worker.
+	bool flow_recorded = false;
+#ifdef WIVRN_USE_NCNN_FLOW
+	if (flow_capture)
+	{
+		const auto fps_divider = session.get_settings()->fps_divider;
+		flow_recorded = flow_capture->record(cmd,
+		        {.id = images[i].frame_index, .pose = view_info.pose, .fov = view_info.fov,
+		         .squashed = not direct, .alpha = view_info.alpha,
+		         .app_display_time_ns = app_display_time_ns,
+		         .predicted_display_time_ns = static_cast<int64_t>(frame.rendering.predicted_display_time_ns)},
+		        src, src_rect, flip_y, frame_rate.load(), fps_divider);
+		if (flow_recorded)
+			cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 3);
+	}
+#endif
+
 	view_info.foveation = foveation.foveate(
 	        vk.device,
 	        cmd,
@@ -655,15 +687,6 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	// Priority 2 (Stage 3 external depth IPC) is deferred until AFTER waitSemaphores(*sem)
 	// completes so the GPU finishes Frame N + DXVK's depth compute shader before SHM read.
 	const uint64_t cur_frame_id = images[i].frame_index;
-	// Application frame shown by this commit: its projection layer carries the predicted display
-	// time the application got from xrWaitFrame
-	int64_t app_display_time_ns = 0;
-	for (const auto & layer: std::span(layer_accum.layers, layer_accum.layer_count))
-		if (layer.data.type == XRT_LAYER_PROJECTION or layer.data.type == XRT_LAYER_PROJECTION_DEPTH)
-		{
-			app_display_time_ns = layer.data.timestamp;
-			break;
-		}
 	std::shared_ptr<depth_capture> active_depth_cap;
 	std::optional<uint64_t> depth_compute_wait;
 	vk::Semaphore depth_compute_sem = nullptr;
@@ -785,10 +808,11 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	}
 	else
 	{
+		const uint32_t timestamps = flow_recorded ? 4 : 3;
 		auto [res, ts] = query_pool.getResults<uint64_t>(
 		        0,
-		        3,
-		        3 * sizeof(uint64_t),
+		        timestamps,
+		        timestamps * sizeof(uint64_t),
 		        sizeof(uint64_t),
 		        vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
 
@@ -796,7 +820,11 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		{
 			static const auto period = vk.physical_device.getProperties().limits.timestampPeriod;
 			squasher_times.add((ts[1] - ts[0]) * period / 1e3);
-			foveation_times.add((ts[2] - ts[1]) * period / 1e3);
+			foveation_times.add((ts[2] - ts[flow_recorded ? 3 : 1]) * period / 1e3);
+#ifdef WIVRN_USE_NCNN_FLOW
+			if (flow_recorded)
+				flow_capture->complete((ts[3] - ts[1]) * period / 1e3);
+#endif
 		}
 
 		// Priority 2: Acquire Stage 3 external depth AFTER GPU work for Frame N completes.
@@ -1001,7 +1029,7 @@ compositor::compositor(wivrn_session & session) :
                             }),
         query_pool(vk.device, vk::QueryPoolCreateInfo{
                                       .queryType = vk::QueryType::eTimestamp,
-                                      .queryCount = 3,
+                                      .queryCount = 4,
                               }),
         settings(get_encoder_settings(vk, session)),
         images{make_images(vk, cmd_pool, settings)},
@@ -1075,6 +1103,19 @@ compositor::compositor(wivrn_session & session) :
 	if (const char * env = std::getenv("WIVRN_FORCE_DEPTH_CAPTURE"); env and std::string_view(env) == "1")
 		force_depth_capture = true;
 
+#ifdef WIVRN_USE_NCNN_FLOW
+	if (const auto * model = std::getenv("WIVRN_FLOW_MODEL"); model and *model)
+	{
+		try
+		{
+			flow_capture = std::make_unique<flow::capture>(vk, model);
+		}
+		catch (const std::exception & e)
+		{
+			U_LOG_W("SpaceWarp flow initialization failed: %s", e.what());
+		}
+	}
+#endif
 	ext_depth_thread = std::jthread{[this](std::stop_token t) { ext_depth_work(t); }};
 	comp_multi_set_frame_predicted_hook(&compositor::on_app_frame_predicted, this);
 
@@ -1247,6 +1288,29 @@ void compositor::submit_external_depth_locked(
 	if (src_discontinuity or delta.force_discontinuity)
 		flags |= spacewarp_flag_discontinuity;
 
+	residual_mv_cpu_input mv_in{};
+	const residual_mv_cpu_input * mv_ptr = nullptr;
+	if (frame.has_residual_mv and not frame.mv_pixels.empty() and not(flags & spacewarp_flag_discontinuity))
+	{
+		mv_in = residual_mv_cpu_input{
+		        .width = frame.mv_width,
+		        .height = frame.mv_height,
+		        .bbox = frame.mv_bbox,
+		        .max_abs_ndc = frame.mv_max_abs_ndc,
+		        .pixels = frame.mv_pixels,
+		};
+		mv_ptr = &mv_in;
+	}
+
+	static const bool log_mv_timing = [] {
+		const char * value = std::getenv("WIVRN_MV_TIMING");
+		return value and std::string_view(value) == "1";
+	}();
+	if (log_mv_timing)
+		U_LOG_I("SpaceWarp pair frame=%lu fseq=%lu scale=%.4f avatar=%s",
+		        static_cast<unsigned long>(frame_id), static_cast<unsigned long>(frame.producer_frame_seq),
+		        delta.scale, !mv_ptr ? "none" : (flags & spacewarp_flag_mv_absolute) ? "absolute" : "residual");
+
 	depth_cap->submit_cpu_depth(
 	        frame_id,
 	        frame.width,
@@ -1259,7 +1323,8 @@ void compositor::submit_external_depth_locked(
 	        frame.pixels,
 	        delta.app_delta,
 	        hands,
-	        overlays);
+	        overlays,
+	        mv_ptr);
 	last_depth_source = depth_source_kind::external_ipc;
 
 	using d_st = spacewarp_app_delta_tracker::status;
@@ -1438,7 +1503,17 @@ void compositor::configure_spacewarp_depth(uint16_t width, uint16_t height, dept
 	const uint16_t clamped_w = static_cast<uint16_t>(std::clamp<uint16_t>(width, 64, max_dim) & ~1u);
 	const uint16_t clamped_h = static_cast<uint16_t>(std::clamp<uint16_t>(height, 64, max_dim) & ~1u);
 
+#ifdef WIVRN_USE_NCNN_FLOW
+	if (flow_capture)
+	{
+		flow_capture->reset();
+		sink = flow_capture->observe(std::move(sink));
+	}
+#endif
 	auto new_depth_cap = std::make_shared<depth_capture>(vk, clamped_w, clamped_h, std::move(sink));
+	const auto * expected_depth_cap = new_depth_cap.get();
+	const auto depth_fmt = new_depth_cap->depth_format();
+	const auto depth_prec = new_depth_cap->precision_bits();
 	std::shared_ptr<depth_capture> old_depth_cap;
 	std::shared_ptr<external_depth_receiver> old_external_depth;
 
@@ -1451,41 +1526,78 @@ void compositor::configure_spacewarp_depth(uint16_t width, uint16_t height, dept
 		old_depth_cap = std::exchange(depth_cap, std::move(new_depth_cap));
 		ext_app_delta.reset();
 		last_depth_source = depth_source_kind::none;
-
-		if (auto conf = configuration(); conf.external_depth.enabled)
-		{
-			try
-			{
-				external_depth = std::make_shared<external_depth_receiver>(external_depth_receiver::config{
-				        .shm_path = conf.external_depth.shm_path,
-				        .udp_port = conf.external_depth.udp_port,
-				        .max_frame_age = conf.external_depth.max_frame_age,
-				        .timeout = conf.external_depth.timeout,
-				        .requested_width = static_cast<uint16_t>(std::min<uint32_t>(clamped_w, ext_depth_ipc::kMaxDim)),
-				        .requested_height = static_cast<uint16_t>(std::min<uint32_t>(clamped_h, ext_depth_ipc::kMaxDim)),
-				        .requested_format = depth_cap->depth_format(),
-				        .requested_precision = depth_cap->precision_bits(),
-				});
-			}
-			catch (const std::exception & e)
-			{
-				U_LOG_E("External depth receiver disabled: %s", e.what());
-			}
-		}
-		set_app_frame_target();
 	}
-	// old_depth_cap & old_external_depth drain & join outside depth_mutex
+
+	// Drain & destroy the previous receiver outside depth_mutex BEFORE opening the
+	// replacement, otherwise the old instance still holds the SHM flock & UDP port.
+	std::weak_ptr<external_depth_receiver> old_ext_weak = old_external_depth;
+	old_depth_cap.reset();
+	old_external_depth.reset();
+	for (int i = 0; i < 50 and not old_ext_weak.expired(); ++i)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+	std::shared_ptr<external_depth_receiver> new_external_depth;
+	if (auto conf = configuration(); conf.external_depth.enabled)
+	{
+		try
+		{
+			new_external_depth = std::make_shared<external_depth_receiver>(external_depth_receiver::config{
+			        .shm_path = conf.external_depth.shm_path,
+			        .udp_port = conf.external_depth.udp_port,
+			        .max_frame_age = conf.external_depth.max_frame_age,
+			        .timeout = conf.external_depth.timeout,
+			        .requested_width = static_cast<uint16_t>(std::min<uint32_t>(clamped_w, ext_depth_ipc::kMaxDim)),
+			        .requested_height = static_cast<uint16_t>(std::min<uint32_t>(clamped_h, ext_depth_ipc::kMaxDim)),
+			        .requested_format = depth_fmt,
+			        .requested_precision = depth_prec,
+			});
+		}
+		catch (const std::exception & e)
+		{
+			U_LOG_E("External depth receiver disabled: %s", e.what());
+		}
+	}
+
+	if (new_external_depth)
+	{
+		std::lock_guard depth_lock(depth_mutex);
+		if (depth_cap.get() == expected_depth_cap and not external_depth)
+		{
+			external_depth = std::move(new_external_depth);
+			set_app_frame_target();
+		}
+	}
+	// If new_external_depth was not installed due to a concurrent disable/reconfigure,
+	// it is destroyed here outside depth_mutex.
 }
 
 void compositor::set_depth_sink(depth_sink_fn sink)
 {
+#ifdef WIVRN_USE_NCNN_FLOW
+	if (flow_capture and sink)
+		sink = flow_capture->observe(std::move(sink));
+#endif
 	std::lock_guard depth_lock(depth_mutex);
 	if (depth_cap)
 		depth_cap->set_sink(std::move(sink));
 }
 
+void compositor::set_spacewarp_flow_sink(std::function<void(const encoded_flow_frame &)> sink)
+{
+#ifdef WIVRN_USE_NCNN_FLOW
+	if (flow_capture)
+		flow_capture->set_sink(std::move(sink));
+#else
+	(void)sink;
+#endif
+}
+
 void compositor::disable_spacewarp_depth(bool even_if_forced)
 {
+#ifdef WIVRN_USE_NCNN_FLOW
+	if (flow_capture)
+		flow_capture->set_sink({});
+#endif
 	std::shared_ptr<depth_capture> old_depth_cap;
 	std::shared_ptr<external_depth_receiver> old_external_depth;
 	{
@@ -1504,11 +1616,20 @@ void compositor::disable_spacewarp_depth(bool even_if_forced)
 		ext_app_delta.reset();
 		last_depth_source = depth_source_kind::none;
 	}
-	// old_depth_cap & old_external_depth drain & join outside depth_mutex
+	// Drain & join outside depth_mutex, and wait briefly if ext_depth_work still holds wait_ext
+	std::weak_ptr<external_depth_receiver> old_ext_weak = old_external_depth;
+	old_depth_cap.reset();
+	old_external_depth.reset();
+	for (int i = 0; i < 50 and not old_ext_weak.expired(); ++i)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 void compositor::resume()
 {
+#ifdef WIVRN_USE_NCNN_FLOW
+	if (flow_capture)
+		flow_capture->reset();
+#endif
 	for (auto & encoder: encoders)
 		encoder->reset();
 	send_video_stream_description();

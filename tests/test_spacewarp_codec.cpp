@@ -367,6 +367,61 @@ int main()
 		verify_roundtrip(ctx, rnd, w, h, bits, spacewarp_compression::zlib_med_bs);
 	}
 
+	// WVD1 v3 residual MV lossless codec & sentinel preservation
+	{
+		size_t samples = 0;
+		const std::array<std::array<uint16_t, 4>, 2> ok_bbox = {{{10, 20, 90, 140}, {12, 20, 92, 140}}};
+		assert(spacewarp_validate_mv_bboxes(ok_bbox, 384, 384, samples));
+		assert(samples == (80u * 120u + 80u * 120u) * 2u);
+
+		size_t bad_samples = 999;
+		const std::array<std::array<uint16_t, 4>, 2> bad_bbox = {{{10, 20, 400, 140}, {0, 0, 0, 0}}};
+		assert(not spacewarp_validate_mv_bboxes(bad_bbox, 384, 384, bad_samples));
+		assert(bad_samples == 0);
+
+		std::vector<int16_t> mv(samples, 0);
+		for (size_t p = 0; p < samples / 2u; ++p)
+		{
+			if (p % 7 == 0)
+			{
+				mv[p * 2] = 0;
+				mv[p * 2 + 1] = 0;
+			}
+			else if (p % 7 == 1)
+			{
+				mv[p * 2] = spacewarp_mv_zero_avatar_sentinel;
+				mv[p * 2 + 1] = spacewarp_mv_zero_avatar_sentinel;
+			}
+			else
+			{
+				mv[p * 2] = static_cast<int16_t>(3277 - int(p % 31));
+				mv[p * 2 + 1] = static_cast<int16_t>(-1638 + int(p % 17));
+			}
+		}
+		mv[0] = 32767;
+		mv[1] = -32767;
+
+		for (auto mode: {spacewarp_compression::none, spacewarp_compression::zlib_med_bs})
+		{
+			std::vector<uint8_t> comp;
+			std::vector<int16_t> dec;
+			uint32_t raw_bytes = 0;
+			assert(spacewarp_encode_residual_mv(ctx, mv, mode, comp, raw_bytes));
+			assert(raw_bytes == mv.size() * sizeof(int16_t));
+			assert(spacewarp_decode_residual_mv(ctx, comp, raw_bytes, mode, dec));
+			assert(dec == mv);
+		}
+		if (spacewarp_compression_supported(spacewarp_compression::lz4_med_bs))
+		{
+			std::vector<uint8_t> comp;
+			std::vector<int16_t> dec;
+			uint32_t raw_bytes = 0;
+			assert(spacewarp_encode_residual_mv(ctx, mv, spacewarp_compression::lz4_med_bs, comp, raw_bytes));
+			assert(spacewarp_decode_residual_mv(ctx, comp, raw_bytes, spacewarp_compression::lz4_med_bs, dec));
+			assert(dec == mv);
+		}
+	}
+
 	std::printf("ALL spacewarp_codec unit assertions PASSED!\n\nBenchmarks (zlib_med_bs, host CPU):\n");
 	benchmark_scene("room_384_12b", make_room_scene(384, 384, 12), 384, 384, 12, spacewarp_compression::zlib_med_bs);
 	benchmark_scene("room_384_16b", make_room_scene(384, 384, 16), 384, 384, 16, spacewarp_compression::zlib_med_bs);

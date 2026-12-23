@@ -22,6 +22,7 @@ add_library(wivrn-common STATIC EXCLUDE_FROM_ALL
     smp.cpp
     secrets.cpp
     spacewarp_codec.cpp
+    spacewarp_flow_codec.cpp
     wivrn_sockets.cpp
     utils/strings.cpp
     vk/allocation.cpp
@@ -31,7 +32,7 @@ add_library(wivrn-common STATIC EXCLUDE_FROM_ALL
 )
 
 if (NOT MSVC)
-    set_source_files_properties(spacewarp_codec.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+    set_source_files_properties(spacewarp_codec.cpp spacewarp_flow_codec.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 endif()
 
 if (WIVRN_BUILD_DASHBOARD OR WIVRN_BUILD_SERVER)

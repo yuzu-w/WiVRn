@@ -1,0 +1,28 @@
+{
+  "name": "io.github.wivrn.spacewarp-avatar.ndmf",
+  "rootNamespace": "WiVRn.SpaceWarp.Avatar.Editor.Ndmf",
+  "references": [
+    "io.github.wivrn.spacewarp-avatar.runtime",
+    "io.github.wivrn.spacewarp-avatar.editor",
+    "nadena.dev.ndmf"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [
+    "WIVRN_HAS_NDMF"
+  ],
+  "versionDefines": [
+    {
+      "name": "nadena.dev.ndmf",
+      "expression": "",
+      "define": "WIVRN_HAS_NDMF"
+    }
+  ],
+  "noEngineReferences": false
+}

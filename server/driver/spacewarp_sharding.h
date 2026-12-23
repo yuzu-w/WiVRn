@@ -74,6 +74,8 @@ inline size_t spacewarp_header_wire_size(const to_headset::spacewarp_data_shard:
 		sz += 1 + (hand ? 28 : 0);
 	// overlays: 2 bytes vector length (< 0x7fff) + 42 bytes per overlay_t (1 kind + 1 flags + 28 pose + 12 params)
 	sz += 2 + h.overlays.size() * 42;
+	// residual_mv: 1 byte optional tag + 32 bytes (2 width + 2 height + 16 bbox + 4 max_abs_ndc + 4 comp + 4 uncomp)
+	sz += 1 + (h.residual_mv ? 32 : 0);
 	return sz;
 }
 
@@ -141,6 +143,8 @@ size_t spacewarp_emit_shards(const Frame & f, size_t max_payload_size, Send && s
 		const size_t count = std::min(f.overlays.size(), shard_t::max_overlays);
 		header.overlays.assign(f.overlays.begin(), f.overlays.begin() + static_cast<std::ptrdiff_t>(count));
 	}
+	if constexpr (requires { f.residual_mv; })
+		header.residual_mv = f.residual_mv;
 
 	if (discontinuity_only)
 	{
@@ -148,6 +152,7 @@ size_t spacewarp_emit_shards(const Frame & f, size_t max_payload_size, Send && s
 		header.app_delta.reset();
 		header.hands = {};
 		header.overlays.clear();
+		header.residual_mv.reset();
 		send(shard_t{
 		        .frame_idx = f.frame_idx,
 		        .shard_idx = 0,
@@ -198,6 +203,60 @@ size_t spacewarp_emit_shards(const Frame & f, size_t max_payload_size, Send && s
 		        .total_shards = static_cast<uint16_t>(total),
 		        .header = i == 0 ? std::optional(std::move(header)) : std::nullopt,
 		        .payload = payload.subspan(offset, size),
+		        .data = {},
+		});
+		offset += size;
+	}
+	return total;
+}
+
+// Stage 2B: one compressed residual optical flow frame (server/compositor/flow_sender.h)
+struct encoded_flow_frame
+{
+	uint64_t frame_idx = 0;
+	to_headset::spacewarp_flow_shard::header_t header{};
+	std::span<uint8_t> compressed_payload; // per-frame scratch, encrypted in place by send_raw
+};
+
+// Splits a residual motion frame into spacewarp_flow_shard packets. Returns the number of shards
+// emitted, 0 if the header/payload is invalid or does not fit in max_shards.
+template <typename Send>
+size_t spacewarp_emit_flow_shards(const encoded_flow_frame & f, size_t max_payload_size, Send && send)
+{
+	using shard_t = to_headset::spacewarp_flow_shard;
+	if (f.compressed_payload.empty() or max_payload_size == 0 or
+	    f.header.width == 0 or f.header.height == 0 or
+	    f.header.width > shard_t::max_dim or f.header.height > shard_t::max_dim)
+		return 0;
+	const uint64_t expected_bytes = uint64_t(f.header.width) * f.header.height * 4u;
+	if (expected_bytes > shard_t::max_uncompressed_size or f.header.uncompressed_size != uint32_t(expected_bytes))
+		return 0;
+
+	max_payload_size = std::min<size_t>(max_payload_size, 0x7fff'0000);
+	// Shard 0 envelope (24 B) + header_t (30 B) = 54 B overhead.
+	constexpr size_t shard0_overhead = 24 + 30;
+	size_t shard0_max = max_payload_size;
+	if (max_payload_size <= shard_t::max_udp_datagram_size)
+	{
+		if (shard0_overhead >= shard_t::max_udp_datagram_size)
+			return 0;
+		shard0_max = std::min(max_payload_size, shard_t::max_udp_datagram_size - shard0_overhead);
+	}
+	const size_t total = spacewarp_shard_count(f.compressed_payload.size(), shard0_max, max_payload_size);
+	if (total == 0 or total > shard_t::max_shards)
+		return 0;
+
+	size_t offset = 0;
+	for (size_t i = 0; i < total; ++i)
+	{
+		const size_t cap = (i == 0) ? shard0_max : max_payload_size;
+		const size_t size = std::min(cap, f.compressed_payload.size() - offset);
+		send(shard_t{
+		        .frame_idx = f.frame_idx,
+		        .shard_idx = static_cast<uint16_t>(i),
+		        .total_shards = static_cast<uint16_t>(total),
+		        .header = i == 0 ? std::optional(f.header) : std::nullopt,
+		        .payload = f.compressed_payload.subspan(offset, size),
 		        .data = {},
 		});
 		offset += size;

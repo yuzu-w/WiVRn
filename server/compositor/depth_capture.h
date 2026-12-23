@@ -56,8 +56,18 @@ struct encoded_depth_frame
 	std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta;
 	std::array<std::optional<XrPosef>, 2> hands{};
 	std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays; // valid for the duration of the sink callback
+	std::optional<to_headset::spacewarp_data_shard::residual_mv_t> residual_mv;
 	std::span<const uint8_t> compressed_payload; // valid for the duration of the sink callback
 	std::span<const uint16_t> codes;             // uncompressed planar stereo codes, same lifetime
+};
+
+struct residual_mv_cpu_input
+{
+	uint16_t width = 0;
+	uint16_t height = 0;
+	std::array<std::array<uint16_t, 4>, 2> bbox{};
+	float max_abs_ndc = 2.0f;
+	std::span<const int16_t> pixels;
 };
 
 using depth_sink_fn = std::function<void(const encoded_depth_frame &)>;
@@ -135,7 +145,8 @@ public:
 	        std::span<const uint16_t> planar_stereo,
 	        std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta = std::nullopt,
 	        const std::array<std::optional<XrPosef>, 2> & hands = {},
-	        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays = {});
+	        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays = {},
+	        const residual_mv_cpu_input * residual_mv = nullptr);
 
 	// Emits a zero-payload discontinuity notification for frame_idx so the headset asserts FRAME_SKIP_BIT.
 	void submit_discontinuity(uint64_t frame_idx, uint8_t extra_flags = 0);
@@ -172,6 +183,14 @@ private:
 
 		// Used for Stage 3 external CPU depth frames (size <= 2 * 512 * 512 uint16_t)
 		std::vector<uint16_t> cpu_pixels;
+
+		// Optional WVD1 v3 sparse dynamic avatar residual motion vectors
+		bool has_residual_mv = false;
+		uint16_t mv_width = 0;
+		uint16_t mv_height = 0;
+		std::array<std::array<uint16_t, 4>, 2> mv_bbox{};
+		float mv_max_abs_ndc = 2.0f;
+		std::vector<int16_t> mv_pixels;
 
 		// 0 = idle, 1 = busy (owned by submitter or sender thread)
 		std::atomic<uint8_t> busy{0};

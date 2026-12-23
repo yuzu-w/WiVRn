@@ -258,6 +258,8 @@ private:
 	void update_spacewarp_depth(uint32_t fps_divider);
 	// depth_sink_fn: runs on depth_capture's sender thread
 	void send_spacewarp_depth(const encoded_depth_frame &);
+	// flow_sink_fn: runs on flow_capture's Stage 2 post thread
+	void send_spacewarp_flow(const encoded_flow_frame &);
 	void poll_session_loss();
 
 	// checks if a headset is usable with this session

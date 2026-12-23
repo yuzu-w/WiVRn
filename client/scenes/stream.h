@@ -25,9 +25,11 @@
 #include "configuration.h"
 #include "decoder/shard_accumulator.h"
 #include "foveation.h"
+#include "half_rate_latch.h"
 #include "render/imgui_impl.h"
 #include "scene.h"
 #include "scenes/input_profile.h"
+#include "spacewarp_flow_receiver.h"
 #include "stream_defoveator.h"
 #include "stream_spacewarp.h"
 #include "utils/thread_safe.h"
@@ -140,6 +142,24 @@ private:
 	// Stage 2 real depth: created in create() when info.space_warp is advertised, before the
 	// network thread starts, destroyed after it is joined (~stream). Fed from the network thread.
 	std::unique_ptr<wivrn::spacewarp_depth_receiver> depth_receiver;
+	// Stage 2B/3 residual optical flow receiver and telemetry.
+	std::unique_ptr<wivrn::spacewarp_flow_receiver> flow_receiver;
+	struct
+	{
+		uint32_t eligible = 0;
+		uint32_t fused = 0;
+		uint32_t off = 0;
+		uint32_t invalid = 0;
+		uint32_t ready_match = 0;
+		uint32_t ready_mismatch = 0;
+		uint32_t not_ready = 0;
+		std::vector<uint32_t> lead_us;
+		uint64_t prev_rx_bytes = 0;
+		uint64_t prev_rx_decoded = 0;
+		uint64_t prev_rx_decode_ns = 0;
+		uint64_t prev_rx_late_match = 0;
+		uint64_t prev_rx_late_mismatch = 0;
+	} spacewarp_flow_stats;
 	struct
 	{
 		uint32_t real = 0;    // frames rendered with real depth
@@ -308,6 +328,7 @@ public:
 	void operator()(to_headset::server_message &&);
 	void operator()(to_headset::video_stream_data_shard &&);
 	void operator()(to_headset::spacewarp_data_shard &&);
+	void operator()(to_headset::spacewarp_flow_shard &&);
 	void operator()(to_headset::haptics &&);
 	void operator()(to_headset::timesync_query &&);
 	void operator()(to_headset::tracking_control &&);
@@ -385,7 +406,7 @@ private:
 		float skipped_frames = 0;  // percent
 	};
 
-	// Late latch: sleep at the beginning of render() so that the frame is
+	// Late latch: sleep before xrWaitFrame so that the frame is
 	// selected as late as possible, see hmd_traits::late_latch_safety_us
 	struct late_latch_state
 	{
@@ -445,6 +466,8 @@ private:
 		int window_latency_count = 0;
 	};
 	late_latch_state late_latch;
+	half_rate_latch half_latch;
+	float panel_refresh_rate = 0;
 
 	// Pipeline breakdown log
 	struct pipeline_stage

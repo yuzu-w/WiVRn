@@ -39,6 +39,7 @@ namespace wivrn
 // One decoded stereo depth frame, or a discontinuity-only marker (valid == false)
 struct decoded_depth_frame
 {
+	std::chrono::steady_clock::time_point ready_at{};
 	uint64_t frame_idx = 0;
 	uint16_t width = 0;  // per eye
 	uint16_t height = 0; // per eye
@@ -63,6 +64,16 @@ struct decoded_depth_frame
 	// Planar stereo full-range 16-bit codes ready for a VK_FORMAT_R16_* 2-layer upload:
 	// Eye 0 [0, W*H), Eye 1 [W*H, 2*W*H)
 	std::vector<uint16_t> pixels;
+
+	// Optional sparse avatar NDC motion. flags selects absolute XY or legacy residual.
+	// Packed tightly by mv_bbox[0] then mv_bbox[1], interleaved int16_t (dx, dy).
+	// Sentinel: (0,0) = static/non-avatar, (-32768,-32768) = valid zero vector.
+	bool has_residual_mv = false;
+	uint16_t mv_width = 0;
+	uint16_t mv_height = 0;
+	std::array<std::array<uint16_t, 4>, 2> mv_bbox{};
+	float mv_max_abs_ndc = 2.0f;
+	std::vector<int16_t> mv_pixels;
 
 	bool discontinuity() const
 	{
@@ -170,7 +181,7 @@ private:
 
 	void enqueue(decode_job && job);
 	void decode(decode_job & job);
-	void publish(std::shared_ptr<const decoded_depth_frame> frame);
+	void publish(std::shared_ptr<decoded_depth_frame> frame);
 	std::shared_ptr<decoded_depth_frame> acquire_pool_frame();
 	void worker_main();
 

@@ -1,0 +1,24 @@
+{
+  "name": "io.github.wivrn.spacewarp-avatar",
+  "displayName": "WiVRn SpaceWarp Avatar MV Tagger",
+  "version": "0.2.0-preview.1",
+  "unity": "2022.3",
+  "description": "Non-destructive UPM + NDMF build plugin that embeds an anti-DCE DXBC vertex shader signature into VRChat Avatar shaders so DXVK + WiVRn SpaceWarp can compute exact per-vertex dynamic motion vectors.",
+  "keywords": [
+    "vrchat",
+    "wivrn",
+    "spacewarp",
+    "ndmf",
+    "motion-vectors",
+    "dxvk"
+  ],
+  "author": {
+    "name": "WiVRn contributors",
+    "url": "https://github.com/WiVRn/WiVRn"
+  },
+  "license": "GPL-3.0-or-later",
+  "dependencies": {},
+  "vpmDependencies": {
+    "nadena.dev.ndmf": ">=1.4.0 <2.0.0"
+  }
+}

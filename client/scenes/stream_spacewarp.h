@@ -19,6 +19,7 @@
 #pragma once
 
 #include "spacewarp_depth_receiver.h"
+#include "spacewarp_flow_receiver.h"
 #include "vk/allocation.h"
 #include "xr/swapchain.h"
 #include <array>
@@ -83,6 +84,7 @@ public:
 		std::array<std::optional<XrPosef>, 2> hands{};
 		std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t> overlays{};
 		depth_input depth{};
+		const wivrn::decoded_flow_frame * flow_frame = nullptr;
 	};
 
 	// Why synthesis was skipped on the most recent record() call
@@ -131,6 +133,21 @@ public:
 		return last_app_delta_status_;
 	}
 
+	// What record() did with frame_input::flow_frame
+	enum class flow_status : uint8_t
+	{
+		not_applicable,
+		used,
+		off,
+		none,
+		mismatch,
+		invalid,
+	};
+	flow_status last_flow_status() const
+	{
+		return last_flow_status_;
+	}
+
 	// Move-only RAII swapchain acquire/release guard:
 	// prevents swapchain leaks on partial acquire failure or mid-frame exceptions.
 	class acquired_frame
@@ -170,6 +187,7 @@ public:
 	XrExtent2Di extent() const { return mv_extent; }
 	vk::Format mv_format() const { return mv_format_; }
 	vk::Format depth_format() const { return depth_format_; }
+	bool late_latch_enabled() const { return live_late_latch_ and not live_force_skip_; }
 	bool live_enabled() const { return live_enabled_; }
 	bool force_const_depth() const { return live_force_const_depth_; }
 	bool real_depth_available() const { return depth_path_available_; }
@@ -186,6 +204,10 @@ public:
 	// Call unconditionally once per rendered frame before checking live_enabled()
 	void poll_live_properties();
 	void reset_history();
+	std::optional<uint64_t> history_frame_index() const
+	{
+		return history.valid ? std::optional(history.frame_index) : std::nullopt;
+	}
 
 	// Acquire & wait both swapchains with partial-failure rollback.
 	// Only call inside render_frame == true when submitting SpaceWarp.
@@ -239,6 +261,37 @@ private:
 	};
 	static constexpr size_t depth_upload_slot_count = 2;
 
+	// Double-buffered sparse per-eye-bbox residual MV upload slot (2-layer VK_FORMAT_R16G16_SINT)
+	struct mv_upload_slot
+	{
+		buffer_allocation staging;
+		image_allocation image;
+		vk::raii::ImageView view = nullptr;
+		uint16_t width = 0;
+		uint16_t height = 0;
+		std::array<std::array<uint16_t, 4>, 2> bbox{};
+		uint64_t frame_idx = 0;
+		const void * frame_ptr = nullptr;
+		bool has_content = false;
+		bool pending_copy = false;
+	};
+	static constexpr size_t mv_upload_slot_count = 2;
+
+	// Double-buffered dense quantized Stage 3 residual optical flow upload slot (2-layer VK_FORMAT_R8G8_SINT)
+	struct flow_upload_slot
+	{
+		buffer_allocation staging;
+		image_allocation image;
+		vk::raii::ImageView view = nullptr;
+		uint16_t width = 0;
+		uint16_t height = 0;
+		uint64_t frame_idx = 0;
+		const void * frame_ptr = nullptr;
+		bool has_content = false;
+		bool pending_copy = false;
+	};
+	static constexpr size_t flow_upload_slot_count = 2;
+
 	static constexpr size_t ubo_slot_count = 2;
 
 	// Destruction order (reverse): framebuffers -> image_views -> buffers/uploads -> pipelines -> layouts -> renderpass -> swapchains
@@ -257,12 +310,23 @@ private:
 	vk::raii::Sampler depth_rx_sampler = nullptr;
 	std::array<depth_upload_slot, depth_upload_slot_count> depth_slots;
 	size_t depth_slot_next = 0;
+	std::array<mv_upload_slot, mv_upload_slot_count> mv_slots;
+	size_t mv_slot_next = 0;
+	image_allocation mv_dummy_image;
+	vk::raii::ImageView mv_dummy_view = nullptr;
+	bool mv_dummy_ready_ = false;
+	std::array<flow_upload_slot, flow_upload_slot_count> flow_slots;
+	size_t flow_slot_next = 0;
+	image_allocation flow_dummy_image;
+	vk::raii::ImageView flow_dummy_view = nullptr;
+	bool flow_dummy_ready_ = false;
 	// Double-buffered host-visible UBO (frame UBO at offset 0, overlay UBO at overlay_ubo_offset_)
 	std::array<buffer_allocation, ubo_slot_count> ubo_slots;
 	size_t ubo_slot_next = 0;
 	vk::DeviceSize overlay_ubo_offset_ = 0;
 
 	app_delta_status last_app_delta_status_ = app_delta_status::not_applicable;
+	flow_status last_flow_status_ = flow_status::not_applicable;
 	skip_reason last_skip_reason_ = skip_reason::none;
 	uint32_t last_overlay_count_ = 0;
 	uint32_t last_active_hands_ = 0;
@@ -275,6 +339,7 @@ private:
 
 	// Live calibration cache (initialized from hmd_traits, refreshed ~1 Hz on Android)
 	bool live_enabled_ = true;
+	bool live_late_latch_ = true;
 	uint32_t live_mv_flip_ = 0;
 	float live_const_depth_m_ = 2.0f;
 	float live_near_z_ = 0.05f;
@@ -296,6 +361,14 @@ private:
 	bool live_hands_ = true;
 	// debug.wivrn.spacewarp_hand_radius: multiplier for hand ellipsoid radii (default 1.0)
 	float live_hand_radius_ = 1.0f;
+	// debug.wivrn.spacewarp_avatar_mv: enable WVD1 v3 sparse dynamic avatar residual MV (default on)
+	bool live_avatar_mv_ = true;
+	bool live_avatar_fill_ = false;
+	// Stage 3 residual optical flow fusion live controls
+	bool live_flow_ = true;
+	float live_flow_scale_ = 1.0f;
+	float live_flow_depth_thresh_ = 0.08f;
+	float live_flow_max_ndc_ = 0.35f;
 	uint32_t prop_poll_counter_ = 0;
 
 	vk::Framebuffer get_framebuffer(int mv_idx, int depth_idx);
@@ -303,4 +376,10 @@ private:
 	depth_upload_slot & prepare_depth_slot(const wivrn::decoded_depth_frame & frame);
 	// Records the staging -> image copy and layout transitions (outside any render pass)
 	void record_depth_upload(vk::raii::CommandBuffer & cmd, depth_upload_slot & slot, const wivrn::decoded_depth_frame & frame);
+	mv_upload_slot & prepare_mv_slot(const wivrn::decoded_depth_frame & frame);
+	void record_mv_upload(vk::raii::CommandBuffer & cmd, mv_upload_slot & slot);
+	void ensure_mv_dummy_ready(vk::raii::CommandBuffer & cmd);
+	flow_upload_slot & prepare_flow_slot(const wivrn::decoded_flow_frame & frame);
+	void record_flow_upload(vk::raii::CommandBuffer & cmd, flow_upload_slot & slot, const wivrn::decoded_flow_frame & frame);
+	void ensure_flow_dummy_ready(vk::raii::CommandBuffer & cmd);
 };

@@ -357,6 +357,7 @@ std::shared_ptr<scenes::stream> scenes::stream::create(std::unique_ptr<wivrn_ses
 				};
 				// Must exist before the network thread starts
 				self->depth_receiver = std::make_unique<wivrn::spacewarp_depth_receiver>();
+				self->flow_receiver = std::make_unique<wivrn::spacewarp_flow_receiver>();
 				spdlog::info("Advertising XR_FB_space_warp to the server: {}x{}", info.space_warp->width, info.space_warp->height);
 			}
 		}
@@ -481,6 +482,8 @@ std::shared_ptr<scenes::stream> scenes::stream::create(std::unique_ptr<wivrn_ses
 void scenes::stream::on_focused()
 {
 	reset_late_latch();
+	if (instance.has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME))
+		panel_refresh_rate = session.get_current_refresh_rate();
 	last_display_time = 0;
 	last_should_render = false;
 	runtime_half_rate_streak = 0;
@@ -657,6 +660,13 @@ void scenes::stream::operator()(to_headset::spacewarp_data_shard && shard)
 	// Network thread: reassembly only, decompression happens on the receiver's worker thread
 	if (depth_receiver)
 		depth_receiver->push_shard(std::move(shard));
+}
+
+void scenes::stream::operator()(to_headset::spacewarp_flow_shard && shard)
+{
+	// Network thread: reassembly only, decompression happens on the receiver's worker thread
+	if (flow_receiver)
+		flow_receiver->push_shard(std::move(shard));
 }
 
 void scenes::stream::push_blit_handle(shard_accumulator * decoder, std::shared_ptr<shard_accumulator::blit_handle> handle)
@@ -923,6 +933,7 @@ bool scenes::stream::is_gui_interactable() const
 void scenes::stream::reset_late_latch()
 {
 	late_latch = {};
+	half_latch = {};
 	compact_late_latch_sleep = 0;
 }
 
@@ -938,7 +949,7 @@ uint32_t scenes::stream::sync_fps_divider()
 		last_runtime_throttled = false;
 		reset_late_latch();
 		if (is_divided and not was_divided)
-			spdlog::info("Half-rate mode enabled (fps_divider={}): disabling late_frame_selection and late_latch", divider);
+			spdlog::info("Half-rate mode enabled (fps_divider={}): waiting for runtime pacing", divider);
 		else if (not is_divided and was_divided)
 			spdlog::info("Full-rate mode restored (fps_divider={}): re-enabling late_frame_selection and late_latch", divider);
 		else
@@ -953,7 +964,7 @@ void scenes::stream::before_wait_frame()
 	// return of xrWaitFrame, so sleeping after it makes the runtime predict
 	// further ahead and the latency diverges. Sleep before calling it instead.
 	//
-	// The target display time is chosen on the vsync grid from the current time,
+	// At full rate the target display time is chosen on the vsync grid from the current time,
 	// not from the previous predicted display time: when xrWaitFrame is called
 	// too late for a vsync it returns the next one, and chasing that would keep
 	// the application one period ahead at half the frame rate.
@@ -961,10 +972,7 @@ void scenes::stream::before_wait_frame()
 	late_latch.sleep_duration = 0;
 	late_latch.target_display_time = 0;
 
-	// Disable late latch when rendering at a divided framerate (e.g. fps_divider == 2):
-	// single-period vsync targeting conflicts with half-rate pacing and would falsely
-	// trigger slot_rejected and extra_safety panic ramp-up.
-	if (sync_fps_divider() > 1)
+	if (sync_fps_divider() > 1 and not half_latch.panel_period)
 		return;
 
 	const XrDuration period = display_time_period;
@@ -973,19 +981,32 @@ void scenes::stream::before_wait_frame()
 	    last_display_time == 0 or period == 0 or late_latch.work_count < late_latch.work_window / 4)
 		return;
 
-	const XrDuration lead = XrDuration(traits.late_latch_compositor_margin_us) * 1000 +
-	                        XrDuration(late_latch.work_p99 * 1e9) +
-	                        XrDuration(traits.late_latch_safety_us) * 1000 +
-	                        late_latch.extra_safety;
+	const XrDuration budget = XrDuration(traits.late_latch_compositor_margin_us) * 1000 +
+	                          XrDuration(late_latch.work_p99 * 1e9) +
+	                          XrDuration(traits.late_latch_safety_us) * 1000;
 	const XrTime now = instance.now();
-	const XrDuration phase = display_time_phase;
-	// Earliest vsync that can be reached with the required lead. The runtime never
-	// returns a display time before the previous one, so no need to check for that.
-	XrTime target = now + lead;
-	target = ((target - phase + period - 1) / period) * period + phase;
-	late_latch.target_display_time = target;
-
-	const XrTime wake_up = target - lead;
+	XrTime wake_up;
+	if (half_latch.panel_period)
+	{
+		// A rejected slot can move the prediction a whole period ahead.
+		// Give the runtime one unpaced wait to recover before sleeping again.
+		if (late_latch.slot_rejected)
+			return;
+		const XrDuration lead = half_latch.minimum_lead(budget, late_latch.extra_safety);
+		wake_up = half_latch.wake_up(last_display_time, now, lead);
+		if (not wake_up)
+			return;
+		late_latch.target_display_time = last_display_time + 2 * half_latch.panel_period;
+	}
+	else
+	{
+		const XrDuration lead = budget + late_latch.extra_safety;
+		const XrDuration phase = display_time_phase;
+		// Earliest vsync that can be reached with the required lead.
+		const XrTime target = ((now + lead - phase + period - 1) / period) * period + phase;
+		late_latch.target_display_time = target;
+		wake_up = target - lead;
+	}
 	if (wake_up > now)
 	{
 		late_latch.sleep_duration = wake_up - now;
@@ -998,11 +1019,15 @@ void scenes::stream::before_wait_frame()
 
 void scenes::stream::late_latch_begin_frame(const XrFrameState & frame_state)
 {
-	if (sync_fps_divider() > 1)
+	if (sync_fps_divider() > 1 and not half_latch.panel_period)
 		return;
-	late_latch.window_prediction += frame_state.predictedDisplayTime - instance.now();
-	late_latch.slot_rejected = late_latch.target_display_time and frame_state.predictedDisplayPeriod and
-	                           frame_state.predictedDisplayTime > late_latch.target_display_time + frame_state.predictedDisplayPeriod / 2;
+	const XrDuration prediction = frame_state.predictedDisplayTime - instance.now();
+	late_latch.window_prediction += prediction;
+	if (half_latch.panel_period and not late_latch.target_display_time)
+		half_latch.lead = prediction;
+	const XrDuration period = half_latch.panel_period ? half_latch.panel_period : frame_state.predictedDisplayPeriod;
+	late_latch.slot_rejected = late_latch.target_display_time and period and
+	                           frame_state.predictedDisplayTime > late_latch.target_display_time + period / 2;
 	late_latch.timing = true;
 	late_latch.work_start = std::chrono::steady_clock::now();
 	late_latch.submit_time.reset();
@@ -1010,8 +1035,7 @@ void scenes::stream::late_latch_begin_frame(const XrFrameState & frame_state)
 
 void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_frame)
 {
-	if (sync_fps_divider() > 1)
-		return;
+	sync_fps_divider(); // draw_gui may have changed the divider
 	if (not late_latch.timing)
 		return;
 	late_latch.timing = false;
@@ -1035,7 +1059,10 @@ void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_fram
 	// Adaptive safety margin: fast increase when the runtime skips frames,
 	// slow decrease after a calm period, evaluated once per window so that a
 	// single burst of skips is not counted several times.
-	const bool adapt = ++late_latch.frames_total >= late_latch_state::warmup_frames and application::get_hmd_traits().late_latch_adaptive;
+	++late_latch.frames_total;
+	const bool half_rate = half_latch.panel_period > 0;
+	const bool adapt = application::get_hmd_traits().late_latch_adaptive and
+	                   (half_rate or late_latch.frames_total >= late_latch_state::warmup_frames);
 	// Only a rejected slot (xrWaitFrame returned a later vsync than the one we
 	// targeted) drives the safety margin: it is the precise signal that we called
 	// it too late. Skipped display periods also happen for unrelated reasons
@@ -1052,7 +1079,9 @@ void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_fram
 	// the frame rate, so react within a few frames instead of a full window
 	++late_latch.panic_frames;
 	late_latch.panic_skips += late;
-	if (late_latch.panic_frames >= late_latch_state::panic_window)
+	// At half rate losing one slot costs two refreshes. Back off on the
+	// first miss, including during warmup, and keep the settling interval.
+	if (half_rate or late_latch.panic_frames >= late_latch_state::panic_window)
 	{
 		if (adapt and late_latch.panic_skips > late_latch_state::skip_ratio_panic * late_latch.panic_frames and late_latch.extra_safety < late_latch.extra_safety_cap)
 		{
@@ -1120,7 +1149,7 @@ void scenes::stream::late_latch_end_frame(bool repeated_frame, bool skipped_fram
 			late_latch.settle_frames = late_latch_state::settle_frames_after_increase;
 			spdlog::info("late latch: {:.1f}% rejected frames, safety margin increased to {}us", 100 * late_ratio, late_latch.extra_safety / 1000);
 		}
-		else if (late_ratio < late_latch_state::skip_ratio_low)
+		else if (half_rate ? late_latch.window_late == 0 : late_ratio < late_latch_state::skip_ratio_low)
 		{
 			if (late_latch.calm_windows < late_latch.calm_windows_before_decrease)
 				++late_latch.calm_windows;
@@ -1157,8 +1186,12 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	{
 		runtime_half_rate_streak = 0;
 		last_runtime_throttled = false;
+		if (half_latch.panel_period)
+			reset_late_latch();
 		if (spacewarp)
 			spacewarp->reset_history();
+		if (flow_receiver)
+			flow_receiver->reset();
 		// TODO: stop/restart video stream
 		session.begin_frame();
 		session.end_frame(frame_state.predictedDisplayTime, {});
@@ -1178,7 +1211,9 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	}
 
 	// The runtime skipped a display period since the last frame: we were too late
-	const bool skipped_frame = frame_state.predictedDisplayPeriod and real_display_period > frame_state.predictedDisplayPeriod * 3 / 2;
+	const bool skipped_frame = half_latch.panel_period
+	                                   ? half_latch.skipped(real_display_period)
+	                                   : frame_state.predictedDisplayPeriod and real_display_period > frame_state.predictedDisplayPeriod * 3 / 2;
 
 	// Work timer for late latch (the sleep itself happens in before_wait_frame)
 	late_latch_begin_frame(frame_state);
@@ -1250,10 +1285,8 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	}
 
 	const uint32_t fps_div = sync_fps_divider();
-	const XrDuration panel_period =
-	        (video_stream_description and video_stream_description->refresh_rate > 1.0f)
-	                ? static_cast<XrDuration>(1'000'000'000.0 / video_stream_description->refresh_rate)
-	                : frame_state.predictedDisplayPeriod;
+	const float panel_hz = panel_refresh_rate > 1.f ? panel_refresh_rate : (video_stream_description ? video_stream_description->refresh_rate : 0.f);
+	const XrDuration panel_period = panel_hz > 1.f ? static_cast<XrDuration>(1'000'000'000.0 / panel_hz) : frame_state.predictedDisplayPeriod;
 	const XrDuration effective_step = std::max<XrDuration>(real_display_period.load(), frame_state.predictedDisplayPeriod);
 	if (fps_div > 1 and panel_period > 0 and effective_step >= panel_period * 3 / 2)
 		runtime_half_rate_streak = std::min(runtime_half_rate_streak + 1u, 4u);
@@ -1447,6 +1480,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		select_frames();
 
 	bool render_frame = late_selection or should_render();
+	bool submitted_spacewarp = false;
 	XrExtent2Di extents[view_count];
 	int image_index = -1;
 
@@ -1572,6 +1606,25 @@ void scenes::stream::render(const XrFrameState & frame_state)
 					depth_stream_active = depth_receiver->active(std::chrono::milliseconds(500));
 				}
 				auto sw_depth = spacewarp->select_depth(depth_frame.get(), depth_stream_active);
+				// Stage 2B receive-only snapshot at the exact SpaceWarp query deadline (no fusion).
+				const auto flow_query_time = std::chrono::steady_clock::now();
+				const auto flow_prev_hist = spacewarp->history_frame_index();
+				std::shared_ptr<const wivrn::decoded_flow_frame> flow_frame;
+				if (flow_receiver and eye_frames_match and sw_depth.frame)
+					flow_frame = flow_receiver->lookup(frame_idx);
+				// Opt-in per-frame diagnostics. Keep both timestamps on the headset's steady clock.
+				static const bool log_mv_timing = env<bool>("spacewarp_mv_timing").value_or(false);
+				if (log_mv_timing)
+				{
+					const auto * f = sw_depth.frame;
+					const auto lead_us = f ? std::chrono::duration_cast<std::chrono::microseconds>(
+					                                 std::chrono::steady_clock::now() - f->ready_at).count()
+					                       : -1;
+					const char * mode = !f || !f->has_residual_mv ? "none" :
+					                    (f->flags & spacewarp_flag_mv_absolute) ? "absolute" : "residual";
+					spdlog::info("SpaceWarp lookup frame={} eyes_match={} repeated={} depth_lead_us={} avatar={}",
+					             frame_idx, eye_frames_match, repeated, lead_us, mode);
+				}
 
 				if (spacewarp->force_const_depth())
 					++spacewarp_depth_stats.forced;
@@ -1621,6 +1674,76 @@ void scenes::stream::render(const XrFrameState & frame_state)
 						             rx.frames_evicted_incomplete,
 						             rx.frames_dropped_queue,
 						             avg_decode_us);
+						if (flow_receiver)
+						{
+							const auto frx = flow_receiver->get_stats();
+							if (frx.shards_received > 0)
+							{
+								const double win_s = std::max(1e-3, double(frame_state.predictedDisplayTime - spacewarp_depth_stats.last_log) / 1e9);
+								const uint64_t d_bytes = frx.compressed_bytes >= spacewarp_flow_stats.prev_rx_bytes ? frx.compressed_bytes - spacewarp_flow_stats.prev_rx_bytes : 0;
+								const uint64_t d_dec = frx.frames_decoded >= spacewarp_flow_stats.prev_rx_decoded ? frx.frames_decoded - spacewarp_flow_stats.prev_rx_decoded : 0;
+								const uint64_t d_ns = frx.decode_time_ns >= spacewarp_flow_stats.prev_rx_decode_ns ? frx.decode_time_ns - spacewarp_flow_stats.prev_rx_decode_ns : 0;
+								const uint64_t d_late_match = frx.frames_late_match >= spacewarp_flow_stats.prev_rx_late_match ? frx.frames_late_match - spacewarp_flow_stats.prev_rx_late_match : 0;
+								const uint64_t d_late_mis = frx.frames_late_mismatch >= spacewarp_flow_stats.prev_rx_late_mismatch ? frx.frames_late_mismatch - spacewarp_flow_stats.prev_rx_late_mismatch : 0;
+								const double rx_mbps = double(d_bytes) * 8.0 / win_s / 1e6;
+								const uint64_t flow_avg_dec_us = d_dec ? (d_ns / d_dec) / 1000 : 0;
+								auto pct_ms = [](std::vector<uint32_t> & v, size_t p) -> double {
+									if (v.empty())
+										return 0.0;
+									std::ranges::sort(v);
+									const size_t idx = std::min(v.size() - 1, ((v.size() * p + 99) / 100) - 1);
+									return double(v[idx]) / 1000.0;
+								};
+								auto late_us = flow_receiver->take_late_samples();
+								const double lead_p50 = pct_ms(spacewarp_flow_stats.lead_us, 50);
+								const double lead_p95 = pct_ms(spacewarp_flow_stats.lead_us, 95);
+								const double late_p50 = pct_ms(late_us, 50);
+								const double late_p95 = pct_ms(late_us, 95);
+								const double late_p99 = pct_ms(late_us, 99);
+								const double on_time_pct = spacewarp_flow_stats.eligible ? 100.0 * spacewarp_flow_stats.ready_match / spacewarp_flow_stats.eligible : 0.0;
+								const double fused_pct = spacewarp_flow_stats.eligible ? 100.0 * spacewarp_flow_stats.fused / spacewarp_flow_stats.eligible : 0.0;
+								spdlog::info("SpaceWarp flow: eligible={} fused={}({:.1f}%) ready={}/{}({:.1f}%) off={} inv_f={} not_ready={} lead(p50/p95)={:.2f}/{:.2f}ms late={}/{}({:.2f}/{:.2f}/{:.2f}ms) | rx mbps={:.2f} shards={} dup={} inv={} stale={} dec={} fail={} evict={} qdrop={} avg_dec_us={}",
+								             spacewarp_flow_stats.eligible,
+								             spacewarp_flow_stats.fused,
+								             fused_pct,
+								             spacewarp_flow_stats.ready_match,
+								             spacewarp_flow_stats.ready_mismatch,
+								             on_time_pct,
+								             spacewarp_flow_stats.off,
+								             spacewarp_flow_stats.invalid,
+								             spacewarp_flow_stats.not_ready,
+								             lead_p50,
+								             lead_p95,
+								             d_late_match,
+								             d_late_mis,
+								             late_p50,
+								             late_p95,
+								             late_p99,
+								             rx_mbps,
+								             frx.shards_received,
+								             frx.shards_duplicate,
+								             frx.shards_invalid,
+								             frx.shards_stale,
+								             frx.frames_decoded,
+								             frx.frames_failed,
+								             frx.frames_evicted,
+								             frx.frames_dropped,
+								             flow_avg_dec_us);
+								spacewarp_flow_stats.prev_rx_bytes = frx.compressed_bytes;
+								spacewarp_flow_stats.prev_rx_decoded = frx.frames_decoded;
+								spacewarp_flow_stats.prev_rx_decode_ns = frx.decode_time_ns;
+								spacewarp_flow_stats.prev_rx_late_match = frx.frames_late_match;
+								spacewarp_flow_stats.prev_rx_late_mismatch = frx.frames_late_mismatch;
+							}
+							spacewarp_flow_stats.eligible = 0;
+							spacewarp_flow_stats.fused = 0;
+							spacewarp_flow_stats.off = 0;
+							spacewarp_flow_stats.invalid = 0;
+							spacewarp_flow_stats.ready_match = 0;
+							spacewarp_flow_stats.ready_mismatch = 0;
+							spacewarp_flow_stats.not_ready = 0;
+							spacewarp_flow_stats.lead_us.clear();
+						}
 					}
 					const XrTime last_log = frame_state.predictedDisplayTime;
 					spacewarp_depth_stats = {};
@@ -1646,8 +1769,49 @@ void scenes::stream::render(const XrFrameState & frame_state)
 				        .overlays = depth_frame ? std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t>(depth_frame->overlays)
 				                                : std::span<const wivrn::to_headset::spacewarp_data_shard::overlay_t>{},
 				        .depth = sw_depth,
+				        .flow_frame = flow_frame.get(),
 				};
 				space_warp_info = spacewarp->record(command_buffer, *sw_frame, sw_input);
+				if (flow_receiver and sw_depth.frame and flow_prev_hist and
+				    spacewarp->last_skip_reason() == stream_spacewarp::skip_reason::none)
+				{
+					++spacewarp_flow_stats.eligible;
+					switch (spacewarp->last_flow_status())
+					{
+						case stream_spacewarp::flow_status::used:
+							++spacewarp_flow_stats.fused;
+							break;
+						case stream_spacewarp::flow_status::off:
+							++spacewarp_flow_stats.off;
+							break;
+						case stream_spacewarp::flow_status::invalid:
+							++spacewarp_flow_stats.invalid;
+							break;
+						default:
+							break;
+					}
+					if (flow_frame)
+					{
+						if (flow_frame->prev_frame_idx == *flow_prev_hist)
+						{
+							++spacewarp_flow_stats.ready_match;
+							const int64_t lead_us = std::max<int64_t>(
+							        0,
+							        std::chrono::duration_cast<std::chrono::microseconds>(flow_query_time - flow_frame->ready_at).count());
+							if (spacewarp_flow_stats.lead_us.size() < 4096)
+								spacewarp_flow_stats.lead_us.push_back(static_cast<uint32_t>(std::min<int64_t>(lead_us, std::numeric_limits<uint32_t>::max())));
+						}
+						else
+						{
+							++spacewarp_flow_stats.ready_mismatch;
+						}
+					}
+					else
+					{
+						++spacewarp_flow_stats.not_ready;
+						flow_receiver->record_missed_query(frame_idx, *flow_prev_hist, flow_query_time);
+					}
+				}
 				if (spacewarp->last_overlay_count() > 0)
 					++spacewarp_depth_stats.overlay_frames;
 				if (spacewarp->last_active_hands() > 0)
@@ -1703,12 +1867,16 @@ void scenes::stream::render(const XrFrameState & frame_state)
 				sw_frame.reset();
 				space_warp_info.reset();
 				spacewarp->reset_history();
+				if (flow_receiver)
+					flow_receiver->reset();
 				spacewarp_discontinuity = true;
 			}
 		}
 		else if (spacewarp)
 		{
 			spacewarp->reset_history();
+			if (flow_receiver)
+				flow_receiver->reset();
 			spacewarp_discontinuity = false;
 		}
 
@@ -1860,6 +2028,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 			if (late_latch.timing)
 				late_latch.submit_time = std::chrono::steady_clock::now();
 			render_end();
+			submitted_spacewarp = space_warp_info.has_value();
 		}
 		catch (std::system_error & e)
 		{
@@ -1962,6 +2131,20 @@ void scenes::stream::render(const XrFrameState & frame_state)
 		}
 	}
 
+	// Only time actual half-rate submissions. A full-rate runtime with
+	// alternating discards must never feed its samples into the controller.
+	const bool latch_half = fps_div == 2 and runtime_throttled and submitted_spacewarp and
+	                        spacewarp->late_latch_enabled() and application::get_hmd_traits().late_latch_safety_us and
+	                        panel_hz > 1.f and frame_state.predictedDisplayPeriod > 0 and
+	                        (half_latch.panel_period or
+	                         (real_display_period >= panel_period * 3 / 2 and real_display_period <= panel_period * 5 / 2));
+	if (half_latch.panel_period != (latch_half ? panel_period : 0))
+	{
+		reset_late_latch();
+		half_latch.panel_period = latch_half ? panel_period : 0;
+		spdlog::info("Half-rate late latch: enabled={}, panel={}Hz, predicted period={}us", latch_half, panel_hz, frame_state.predictedDisplayPeriod / 1000);
+	}
+
 	late_latch_end_frame(
 	        std::ranges::any_of(current_blit_handles, [](const auto & h) { return h and h->feedback.times_displayed >= 2; }),
 	        skipped_frame);
@@ -2000,6 +2183,8 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
 		defoveator->reset_pipelines();
 	if (spacewarp)
 		spacewarp->reset_history();
+	if (flow_receiver)
+		flow_receiver->reset();
 	{
 		std::unique_lock fl(frames_mutex);
 		last_displayed_frame_index.reset();
@@ -2105,6 +2290,8 @@ void scenes::stream::ensure_spacewarp(bool enable)
 	{
 		update_spacewarp_gpu_boost(false);
 		spacewarp.reset();
+		if (flow_receiver)
+			flow_receiver->reset();
 		spacewarp_discontinuity = true;
 	}
 }
@@ -2232,6 +2419,13 @@ void scenes::stream::on_xr_event(const xr::event & event)
 				recenter_requested = true;
 			break;
 		case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB:
+			panel_refresh_rate = event.refresh_rate_changed.toDisplayRefreshRate;
+			if (active_fps_divider > 1)
+			{
+				runtime_half_rate_streak = 0;
+				last_runtime_throttled = false;
+				reset_late_latch();
+			}
 			network_session->send_control(from_headset::refresh_rate_changed{
 			        .from = event.refresh_rate_changed.fromDisplayRefreshRate,
 			        .to = event.refresh_rate_changed.toDisplayRefreshRate,

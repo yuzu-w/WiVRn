@@ -57,6 +57,7 @@ struct fake_encoded_depth_frame
 	std::optional<shard_t::app_delta_t> app_delta;
 	std::array<std::optional<XrPosef>, 2> hands{};
 	std::vector<shard_t::overlay_t> overlays;
+	std::optional<shard_t::residual_mv_t> residual_mv;
 	std::span<const uint8_t> compressed_payload;
 };
 
@@ -182,12 +183,12 @@ void test_shard_roundtrip_and_wire_size()
 	        .data = {},
 	};
 
-	// header_t without app_delta, hands, overlays:
-	// 28 base + 1 app_delta tag + 2 hands tags + 2 overlays len = 33 bytes
-	CHECK(serialized_size(*shard.header) == 33);
+	// header_t without app_delta, hands, overlays, residual_mv:
+	// 28 base + 1 app_delta tag + 2 hands tags + 2 overlays len + 1 residual_mv tag = 34 bytes
+	CHECK(serialized_size(*shard.header) == 34);
 	CHECK(spacewarp_header_wire_size(*shard.header) == serialized_size(*shard.header));
 
-	// header_t with app_delta: 33 + 36 = 69 bytes
+	// header_t with app_delta: 34 + 36 = 70 bytes
 	shard.header->app_delta = shard_t::app_delta_t{
 	        .prev_frame_idx = 0x0123'4567'89ab'cde0ull,
 	        .pose = {
@@ -195,7 +196,7 @@ void test_shard_roundtrip_and_wire_size()
 	                .position = {0.1f, -0.02f, 0.3f},
 	        },
 	};
-	CHECK(serialized_size(*shard.header) == 69);
+	CHECK(serialized_size(*shard.header) == 70);
 	CHECK(spacewarp_header_wire_size(*shard.header) == serialized_size(*shard.header));
 
 	const size_t wire = udp_datagram_size(shard);
@@ -453,6 +454,142 @@ void test_dim_clamp()
 	std::printf("[PASS] headset recommended dimension validation & clamping\n");
 }
 
+void test_residual_mv_header_wire_size()
+{
+	std::vector<uint8_t> payload(5000, 0xAB);
+	fake_encoded_depth_frame f{
+	        .frame_idx = 321,
+	        .width = 384,
+	        .height = 384,
+	        .uncompressed_size = 384u * 384u * 4u,
+	        .flags = spacewarp_flag_external_src | spacewarp_flag_has_mv,
+	        .app_delta = shard_t::app_delta_t{.prev_frame_idx = 320, .pose = {.orientation = {0, 0, 0, 1}, .position = {0.1f, 0.0f, -0.2f}}},
+	        .hands = {XrPosef{.orientation = {0, 0, 0, 1}, .position = {-0.2f, 1.0f, -0.3f}},
+	                  XrPosef{.orientation = {0, 0, 0, 1}, .position = {0.2f, 1.0f, -0.3f}}},
+	        .overlays = std::vector<shard_t::overlay_t>(
+	                shard_t::max_overlays,
+	                shard_t::overlay_t{
+	                        .kind = shard_t::overlay_t::kind_t::quad,
+	                        .flags = shard_t::overlay_t::flag_eye_left | shard_t::overlay_t::flag_eye_right,
+	                        .pose = {.orientation = {0, 0, 0, 1}, .position = {0, 0, -1}},
+	                        .params = {1.0f, 0.5f, 0.0f},
+	                }),
+	        .residual_mv = shard_t::residual_mv_t{
+	                .width = 384,
+	                .height = 384,
+	                .bbox = {{{40, 60, 220, 300}, {44, 60, 224, 300}}},
+	                .max_abs_ndc = 2.0f,
+	                .compressed_size = 1200,
+	                .uncompressed_size = (180u * 240u * 2u) * 4u,
+	        },
+	        .compressed_payload = payload,
+	};
+
+	std::vector<shard_t> out;
+	const size_t n = spacewarp_emit_shards(f, shard_t::max_payload_size, [&](shard_t && s) {
+		CHECK(udp_datagram_size(s) <= shard_t::max_udp_datagram_size);
+		out.push_back(deserialize<shard_t>(serialize(s)));
+	});
+	CHECK(n >= 4 and out.size() == n);
+	CHECK(out[0].header.has_value());
+	CHECK(out[0].header->residual_mv.has_value());
+	const size_t actual_hdr_bytes = serialize(*out[0].header).size();
+	const size_t calc_hdr_bytes = spacewarp_header_wire_size(*out[0].header);
+	CHECK(actual_hdr_bytes == calc_hdr_bytes);
+	CHECK(out[0].header->residual_mv->bbox[0][2] == 220);
+	CHECK(out[0].header->residual_mv->compressed_size == 1200);
+	std::printf("[PASS] residual_mv header wire size (%zu B exact, shard0 UDP=%zu B <= %zu B)\n",
+	            actual_hdr_bytes,
+	            udp_datagram_size(out[0]),
+	            shard_t::max_udp_datagram_size);
+}
+
+void test_flow_shard_roundtrip_and_limits()
+{
+	using fshard_t = to_headset::spacewarp_flow_shard;
+	constexpr uint16_t gw = 160, gh = 160;
+	constexpr uint32_t uncomp = uint32_t(gw) * gh * 4u;
+	constexpr size_t shard0_max = fshard_t::max_payload_size; // 1352 <= 1412 - 54
+	const size_t max_total_bytes = shard0_max + (fshard_t::max_shards - 1) * fshard_t::max_payload_size;
+
+	auto make_frame_wh = [&](std::span<uint8_t> payload, uint16_t w, uint16_t h, uint32_t u) {
+		return encoded_flow_frame{
+		        .frame_idx = 4242,
+		        .header = {
+		                .prev_frame_idx = 4241,
+		                .width = w,
+		                .height = h,
+		                .luma_width = 320,
+		                .luma_height = 320,
+		                .ndc_step = {0.5f / 320.f, 0.5f / 320.f},
+		                .uncompressed_size = u,
+		                .compression = spacewarp_flow_compression::delta_deflate,
+		                .flags = 0,
+		        },
+		        .compressed_payload = payload,
+		};
+	};
+	auto make_frame = [&](std::span<uint8_t> payload) {
+		return make_frame_wh(payload, gw, gh, uncomp);
+	};
+
+	auto flow_udp_size = [](const fshard_t & s) {
+		serialization_packet p;
+		uint8_t index = 0;
+		p.serialize(index);
+		p.serialize(s);
+		return sizeof(uint64_t) + flatten(p).size();
+	};
+
+	// 1-shard roundtrip + UDP datagram bound
+	std::vector<uint8_t> one(300, 0x5A);
+	std::vector<fshard_t> out;
+	size_t n = spacewarp_emit_flow_shards(make_frame(one), fshard_t::max_payload_size, [&](fshard_t && s) {
+		CHECK(flow_udp_size(s) <= fshard_t::max_udp_datagram_size);
+		out.push_back(deserialize<fshard_t>(serialize(s)));
+	});
+	CHECK(n == 1 and out.size() == 1);
+	CHECK(out[0].frame_idx == 4242 and out[0].shard_idx == 0 and out[0].total_shards == 1);
+	CHECK(out[0].header.has_value() and out[0].header->prev_frame_idx == 4241);
+	CHECK(out[0].header->width == gw and out[0].header->luma_width == 320);
+	CHECK(out[0].payload.size() == one.size() and std::equal(one.begin(), one.end(), out[0].payload.begin()));
+
+	// Exact max_shards (128) allowed; worst-case shard 0 fits UDP MTU <= 1412 B
+	std::vector<uint8_t> exact(max_total_bytes);
+	std::iota(exact.begin(), exact.end(), uint8_t(0));
+	std::vector<uint8_t> recombined;
+	recombined.reserve(exact.size());
+	size_t max_udp = 0;
+	n = spacewarp_emit_flow_shards(make_frame(exact), fshard_t::max_payload_size, [&](fshard_t && s) {
+		const size_t udp = flow_udp_size(s);
+		max_udp = std::max(max_udp, udp);
+		CHECK(udp <= fshard_t::max_udp_datagram_size);
+		CHECK((s.shard_idx == 0) == s.header.has_value());
+		auto dec = deserialize<fshard_t>(serialize(s));
+		recombined.insert(recombined.end(), dec.payload.begin(), dec.payload.end());
+	});
+	CHECK(n == fshard_t::max_shards and recombined == exact);
+
+	// max_shards + 1 rejected
+	std::vector<uint8_t> over(max_total_bytes + 1, 1);
+	CHECK(spacewarp_emit_flow_shards(make_frame(over), fshard_t::max_payload_size, [](fshard_t &&) {}) == 0);
+
+	// Invalid payload / header rejected
+	CHECK(spacewarp_emit_flow_shards(make_frame({}), fshard_t::max_payload_size, [](fshard_t &&) {}) == 0);
+	CHECK(spacewarp_emit_flow_shards(make_frame_wh(one, 0, gh, 0), fshard_t::max_payload_size, [](fshard_t &&) {}) == 0);
+	CHECK(spacewarp_emit_flow_shards(make_frame_wh(one, 514, gh, 514u * gh * 4u), fshard_t::max_payload_size, [](fshard_t &&) {}) == 0);
+	CHECK(spacewarp_emit_flow_shards(make_frame_wh(one, gw, gh, uncomp + 4), fshard_t::max_payload_size, [](fshard_t &&) {}) == 0);
+
+	// TCP single-shard mode
+	n = spacewarp_emit_flow_shards(make_frame(exact), std::numeric_limits<uint32_t>::max(), [&](fshard_t && s) {
+		CHECK(s.total_shards == 1 and s.shard_idx == 0 and s.payload.size() == exact.size());
+	});
+	CHECK(n == 1);
+
+	std::printf("[PASS] spacewarp_flow_shard round-trip, limits, worst-case UDP=%zu B <= %zu B\n",
+	            max_udp, fshard_t::max_udp_datagram_size);
+}
+
 } // namespace
 
 int main()
@@ -463,6 +600,8 @@ int main()
 	test_split_and_recombine();
 	test_discontinuity_only();
 	test_dim_clamp();
+	test_residual_mv_header_wire_size();
+	test_flow_shard_roundtrip_and_limits();
 	std::printf("ALL spacewarp sharding tests PASSED\n");
 	return 0;
 }

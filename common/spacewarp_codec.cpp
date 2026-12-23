@@ -572,4 +572,206 @@ bool spacewarp_decode_depth(
 	return false;
 }
 
+bool spacewarp_validate_mv_bboxes(
+        const std::array<std::array<uint16_t, 4>, 2> & bbox,
+        uint16_t width,
+        uint16_t height,
+        size_t & out_sample_count) noexcept
+{
+	out_sample_count = 0;
+	if (width < spacewarp_min_depth_dim or width > spacewarp_max_depth_dim or
+	    height < spacewarp_min_depth_dim or height > spacewarp_max_depth_dim)
+		return false;
+
+	size_t total_pixels = 0;
+	for (size_t e = 0; e < 2; ++e)
+	{
+		const uint16_t x0 = bbox[e][0];
+		const uint16_t y0 = bbox[e][1];
+		const uint16_t x1 = bbox[e][2];
+		const uint16_t y1 = bbox[e][3];
+		if (x0 == 0 and y0 == 0 and x1 == 0 and y1 == 0)
+			continue;
+		if (x0 >= x1 or y0 >= y1 or x1 > width or y1 > height)
+			return false;
+		total_pixels += static_cast<size_t>(x1 - x0) * static_cast<size_t>(y1 - y0);
+	}
+	out_sample_count = total_pixels * 2u;
+	return true;
+}
+
+bool spacewarp_encode_residual_mv(
+        spacewarp_codec_context & ctx,
+        std::span<const int16_t> packed_bbox_mv,
+        spacewarp_compression compression,
+        std::vector<uint8_t> & out_compressed,
+        uint32_t & out_uncompressed_size)
+{
+	out_compressed.clear();
+	out_uncompressed_size = 0;
+
+	// Must contain an even number of int16_t samples (dx, dy pairs) and fit in 2 * max_dim^2 pixels.
+	constexpr size_t max_samples = static_cast<size_t>(spacewarp_max_depth_dim) * spacewarp_max_depth_dim * 4u;
+	if (not ctx.state or packed_bbox_mv.empty() or (packed_bbox_mv.size() & 1u) != 0u or packed_bbox_mv.size() > max_samples)
+		return false;
+
+	const size_t pixel_count = packed_bbox_mv.size() / 2u;
+	const uint32_t raw_bytes = static_cast<uint32_t>(packed_bbox_mv.size() * sizeof(int16_t));
+	out_uncompressed_size = raw_bytes;
+
+	switch (compression)
+	{
+		case spacewarp_compression::none: {
+			out_compressed.resize(raw_bytes);
+			std::memcpy(out_compressed.data(), packed_bbox_mv.data(), raw_bytes);
+			return true;
+		}
+
+		case spacewarp_compression::zlib_med_bs:
+		case spacewarp_compression::lz4_med_bs: {
+			auto & s = *ctx.state;
+			// Lossless 4-plane byte split: [dx_hi][dx_lo][dy_hi][dy_lo] preserves (0,0) & INT16_MIN bit-exact.
+			s.filtered_buf.resize(raw_bytes);
+			uint8_t * const dx_hi = s.filtered_buf.data();
+			uint8_t * const dx_lo = dx_hi + pixel_count;
+			uint8_t * const dy_hi = dx_lo + pixel_count;
+			uint8_t * const dy_lo = dy_hi + pixel_count;
+
+			for (size_t i = 0; i < pixel_count; ++i)
+			{
+				const uint16_t ux = static_cast<uint16_t>(packed_bbox_mv[i * 2u]);
+				const uint16_t uy = static_cast<uint16_t>(packed_bbox_mv[i * 2u + 1u]);
+				dx_hi[i] = static_cast<uint8_t>(ux >> 8);
+				dx_lo[i] = static_cast<uint8_t>(ux & 0xFFu);
+				dy_hi[i] = static_cast<uint8_t>(uy >> 8);
+				dy_lo[i] = static_cast<uint8_t>(uy & 0xFFu);
+			}
+
+			if (compression == spacewarp_compression::zlib_med_bs)
+			{
+				if (not s.ensure_deflate())
+					return false;
+				const uLong bound = deflateBound(&s.deflate_stream, raw_bytes);
+				out_compressed.resize(bound);
+
+				s.deflate_stream.next_in = s.filtered_buf.data();
+				s.deflate_stream.avail_in = raw_bytes;
+				s.deflate_stream.next_out = out_compressed.data();
+				s.deflate_stream.avail_out = static_cast<uInt>(out_compressed.size());
+
+				const int ret = deflate(&s.deflate_stream, Z_FINISH);
+				if (ret != Z_STREAM_END)
+				{
+					out_compressed.clear();
+					return false;
+				}
+				out_compressed.resize(s.deflate_stream.total_out);
+				return true;
+			}
+			else
+			{
+#ifdef WIVRN_HAVE_LZ4
+				const int max_dst = LZ4_compressBound(static_cast<int>(raw_bytes));
+				if (max_dst <= 0)
+					return false;
+				out_compressed.resize(static_cast<size_t>(max_dst));
+				const int written = LZ4_compress_fast(
+				        reinterpret_cast<const char *>(s.filtered_buf.data()),
+				        reinterpret_cast<char *>(out_compressed.data()),
+				        static_cast<int>(raw_bytes),
+				        max_dst,
+				        1);
+				if (written <= 0)
+				{
+					out_compressed.clear();
+					return false;
+				}
+				out_compressed.resize(static_cast<size_t>(written));
+				return true;
+#else
+				return false;
+#endif
+			}
+		}
+	}
+	return false;
+}
+
+bool spacewarp_decode_residual_mv(
+        spacewarp_codec_context & ctx,
+        std::span<const uint8_t> compressed,
+        uint32_t expected_uncompressed_size,
+        spacewarp_compression compression,
+        std::vector<int16_t> & out_packed_bbox_mv)
+{
+	constexpr uint32_t max_bytes = static_cast<uint32_t>(spacewarp_max_depth_dim) * spacewarp_max_depth_dim * 8u;
+	if (not ctx.state or expected_uncompressed_size == 0 or (expected_uncompressed_size & 3u) != 0u or
+	    expected_uncompressed_size > max_bytes)
+		return false;
+
+	const size_t sample_count = expected_uncompressed_size / sizeof(int16_t);
+	const size_t pixel_count = sample_count / 2u;
+
+	switch (compression)
+	{
+		case spacewarp_compression::none: {
+			if (compressed.size() != expected_uncompressed_size)
+				return false;
+			out_packed_bbox_mv.resize(sample_count);
+			std::memcpy(out_packed_bbox_mv.data(), compressed.data(), expected_uncompressed_size);
+			return true;
+		}
+
+		case spacewarp_compression::zlib_med_bs:
+		case spacewarp_compression::lz4_med_bs: {
+			if (compressed.empty() or compressed.size() > std::numeric_limits<uInt>::max())
+				return false;
+			auto & s = *ctx.state;
+			s.filtered_buf.resize(expected_uncompressed_size);
+
+			if (compression == spacewarp_compression::zlib_med_bs)
+			{
+				if (not s.ensure_inflate())
+					return false;
+				s.inflate_stream.next_in = const_cast<Bytef *>(compressed.data());
+				s.inflate_stream.avail_in = static_cast<uInt>(compressed.size());
+				s.inflate_stream.next_out = s.filtered_buf.data();
+				s.inflate_stream.avail_out = expected_uncompressed_size;
+				const int ret = inflate(&s.inflate_stream, Z_FINISH);
+				if (ret != Z_STREAM_END or s.inflate_stream.total_out != expected_uncompressed_size)
+					return false;
+			}
+			else
+			{
+#ifdef WIVRN_HAVE_LZ4
+				const int decoded = LZ4_decompress_safe(
+				        reinterpret_cast<const char *>(compressed.data()),
+				        reinterpret_cast<char *>(s.filtered_buf.data()),
+				        static_cast<int>(compressed.size()),
+				        static_cast<int>(expected_uncompressed_size));
+				if (decoded != static_cast<int>(expected_uncompressed_size))
+					return false;
+#else
+				return false;
+#endif
+			}
+
+			out_packed_bbox_mv.resize(sample_count);
+			const uint8_t * const dx_hi = s.filtered_buf.data();
+			const uint8_t * const dx_lo = dx_hi + pixel_count;
+			const uint8_t * const dy_hi = dx_lo + pixel_count;
+			const uint8_t * const dy_lo = dy_hi + pixel_count;
+			for (size_t i = 0; i < pixel_count; ++i)
+			{
+				const uint16_t ux = static_cast<uint16_t>((static_cast<uint16_t>(dx_hi[i]) << 8) | dx_lo[i]);
+				const uint16_t uy = static_cast<uint16_t>((static_cast<uint16_t>(dy_hi[i]) << 8) | dy_lo[i]);
+				out_packed_bbox_mv[i * 2u] = static_cast<int16_t>(ux);
+				out_packed_bbox_mv[i * 2u + 1u] = static_cast<int16_t>(uy);
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
 } // namespace wivrn

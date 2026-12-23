@@ -36,12 +36,14 @@
 #include "packed_quaternion.h"
 #include "smp.h"
 #include "spacewarp_codec.h"
+#include "spacewarp_flow_codec.h"
 #include "wivrn_serialization_types.h"
 
 namespace wivrn
 {
 
-static constexpr int protocol_revision = 2;
+// Revision 4: Stage 2B independent spacewarp_flow_shard packet.
+static constexpr int protocol_revision = 4;
 
 enum class device_id : uint8_t
 {
@@ -963,6 +965,19 @@ public:
 		std::array<float, 3> params;
 	};
 
+	// Optional sparse per-eye avatar motion (residual unless spacewarp_flag_mv_absolute).
+	// When present, the compressed MV payload (compressed_size bytes) is appended directly
+	// after the compressed depth payload in the reassembled shard byte stream.
+	struct residual_mv_t
+	{
+		uint16_t width;                                // MV grid width per eye
+		uint16_t height;                               // MV grid height per eye
+		std::array<std::array<uint16_t, 4>, 2> bbox;   // Per-eye half-open [x0, y0, x1, y1]
+		float max_abs_ndc;                             // Quantization full scale (e.g. 2.0f)
+		uint32_t compressed_size;                      // Byte length appended at tail of reassembled payload
+		uint32_t uncompressed_size;                    // Raw byte length = (bw0*bh0 + bw1*bh1) * 4
+	};
+
 	// Present on shard_idx == 0 only
 	struct header_t
 	{
@@ -980,6 +995,8 @@ public:
 		std::array<std::optional<XrPosef>, 2> hands;
 		// Active quad/cylinder overlays in compositor submission order (<= max_overlays)
 		std::vector<overlay_t> overlays;
+		// Optional sparse dynamic avatar residual motion vectors (WVD1 v3)
+		std::optional<residual_mv_t> residual_mv;
 	};
 	std::optional<header_t> header;
 
@@ -987,6 +1004,40 @@ public:
 	std::span<uint8_t> payload;
 
 	// Container for the data, read payload instead
+	data_holder data;
+};
+
+// Stage 2B residual optical flow shard (separate from spacewarp_data_shard so
+// late/dropped flow never delays depth or video).
+class spacewarp_flow_shard
+{
+public:
+	static constexpr size_t max_udp_datagram_size = 1412;
+	static constexpr size_t max_payload_size = 1352;
+	static constexpr uint16_t max_shards = 128;
+	static constexpr uint16_t max_dim = 512;
+	static constexpr uint32_t max_uncompressed_size = uint32_t(max_dim) * max_dim * 2u * 2u;
+
+	uint64_t frame_idx;
+	uint16_t shard_idx;
+	uint16_t total_shards;
+
+	// Present on shard_idx == 0 only
+	struct header_t
+	{
+		uint64_t prev_frame_idx;
+		uint16_t width;
+		uint16_t height;
+		uint16_t luma_width;
+		uint16_t luma_height;
+		std::array<float, 2> ndc_step;
+		uint32_t uncompressed_size;
+		spacewarp_flow_compression compression;
+		uint8_t flags;
+	};
+	std::optional<header_t> header;
+
+	std::span<uint8_t> payload;
 	data_holder data;
 };
 
@@ -1086,7 +1137,8 @@ using packets = std::variant<
         application_list,
         application_icon,
         running_applications,
-        spacewarp_data_shard>;
+        spacewarp_data_shard,
+        spacewarp_flow_shard>;
 } // namespace to_headset
 } // namespace wivrn
 

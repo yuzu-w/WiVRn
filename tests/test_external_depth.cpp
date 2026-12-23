@@ -86,8 +86,15 @@ void write_test_slot(
 	slot.hdr.detected_near_z[1] = 0.0f;
 	slot.hdr.detected_far_z[0] = 0.0f;
 	slot.hdr.detected_far_z[1] = 0.0f;
-	slot.hdr.reserved2[0] = 0;
-	slot.hdr.reserved2[1] = 0;
+	slot.hdr.mv_flags = 0;
+	slot.hdr.mv_payload_bytes = 0;
+	std::memset(slot.hdr.mv_bbox, 0, sizeof(slot.hdr.mv_bbox));
+	slot.hdr.mv_width = 0;
+	slot.hdr.mv_height = 0;
+	slot.hdr.mv_max_abs_ndc = 2.0f;
+	slot.hdr.mv_avatar_draws = 0;
+	slot.hdr.mv_skipped_draws = 0;
+	std::memset(slot.hdr.reserved3, 0, sizeof(slot.hdr.reserved3));
 
 	if (payload_bytes > 0 and payload_bytes <= sizeof(slot.pixels))
 	{
@@ -141,6 +148,7 @@ void test_mock_python_integration(const std::string & shm_path)
 		       "--drop-every",
 		       "6",
 		       "--camera-pose",
+		       "--avatar-mv",
 		       "--quiet",
 		       nullptr);
 		_exit(127);
@@ -180,12 +188,25 @@ void test_mock_python_integration(const std::string & shm_path)
 				assert(frame.has_detected_clip_z);
 				assert(std::abs(frame.detected_near_z[0] - 0.05f) < 1e-5f);
 				assert(std::abs(frame.detected_far_z[0] - 1000.0f) < 1e-3f);
+				assert(frame.has_residual_mv);
+				assert((frame.flags & spacewarp_flag_has_mv) != 0);
+				assert(frame.mv_width == 128 and frame.mv_height == 128);
+				assert(not frame.mv_pixels.empty());
+				assert(frame.mv_pixels[0] == 0 and frame.mv_pixels[1] == 0);
+				assert(frame.mv_pixels[frame.mv_pixels.size() - 2] == spacewarp_mv_zero_avatar_sentinel);
+				assert(frame.mv_pixels[frame.mv_pixels.size() - 1] == spacewarp_mv_zero_avatar_sentinel);
 
-				// Verify Stage 2 codec roundtrip on mock producer output
+				// Verify Stage 2 codec roundtrip on mock producer output (depth + residual MV)
 				uint32_t raw_bytes = 0;
 				assert(spacewarp_encode_depth(codec_ctx, frame.pixels, frame.width, frame.height, frame.precision_bits, spacewarp_compression::zlib_med_bs, comp, raw_bytes));
 				assert(spacewarp_decode_depth(codec_ctx, comp, raw_bytes, frame.width, frame.height, frame.precision_bits, spacewarp_compression::zlib_med_bs, false, dec));
 				assert(dec == frame.pixels);
+				std::vector<uint8_t> mv_comp;
+				std::vector<int16_t> mv_dec;
+				uint32_t mv_raw_bytes = 0;
+				assert(spacewarp_encode_residual_mv(codec_ctx, frame.mv_pixels, spacewarp_compression::zlib_med_bs, mv_comp, mv_raw_bytes));
+				assert(spacewarp_decode_residual_mv(codec_ctx, mv_comp, mv_raw_bytes, spacewarp_compression::zlib_med_bs, mv_dec));
+				assert(mv_dec == frame.mv_pixels);
 				++got_valid;
 			}
 		}
@@ -705,7 +726,100 @@ void test_v2_camera_pose_and_clip_z(const std::string & shm_path)
 
 	munmap(shm, sizeof(external_depth_shm));
 	close(pfd);
-	std::printf("  [PASS] WVD1 v2 192B slot header: camera pose, detected clip Z, infinite far, and NaN pose fallback\n");
+	std::printf("  [PASS] WVD1 v3 256B slot header: camera pose, detected clip Z, infinite far, and NaN pose fallback\n");
+}
+
+void test_v3_residual_mv_validation(const std::string & shm_path)
+{
+	external_depth_receiver::config cfg{
+	        .shm_path = shm_path,
+	        .udp_port = 0,
+	        .max_frame_age = std::chrono::milliseconds(100),
+	        .timeout = std::chrono::milliseconds(200),
+	        .requested_width = 64,
+	        .requested_height = 64,
+	};
+	external_depth_receiver rx(cfg);
+	int pfd = -1;
+	external_depth_shm * shm = map_producer_shm(shm_path, pfd);
+	const int64_t now = os_monotonic_get_ns();
+
+	assert(shm->server.mv_capabilities == kMvAbsoluteXY);
+	// 1. Valid sparse residual MV with sentinels (0,0), (-32768,-32768), and non-zero delta
+	{
+		write_test_slot(shm, 1, 64, 64, 555, now, 1, slot_flag_valid | slot_flag_has_residual_mv);
+		auto & slot = shm->slots[1 % kNumSlots];
+		slot.hdr.mv_width = 64;
+		slot.hdr.mv_height = 64;
+		slot.hdr.mv_max_abs_ndc = 2.0f;
+		slot.hdr.mv_bbox[0][0] = 10;
+		slot.hdr.mv_bbox[0][1] = 12;
+		slot.hdr.mv_bbox[0][2] = 14;
+		slot.hdr.mv_bbox[0][3] = 15; // 4x3 = 12 px
+		slot.hdr.mv_bbox[1][0] = 0;
+		slot.hdr.mv_bbox[1][1] = 0;
+		slot.hdr.mv_bbox[1][2] = 0;
+		slot.hdr.mv_bbox[1][3] = 0; // empty eye 1
+		slot.hdr.mv_payload_bytes = 12 * 2 * sizeof(int16_t);
+		slot.hdr.mv_avatar_draws = 7;
+		slot.hdr.mv_skipped_draws = 2;
+		for (size_t i = 0; i < 12; ++i)
+		{
+			slot.mv_pixels[i * 2] = (i == 0) ? 0 : (i == 1) ? spacewarp_mv_zero_avatar_sentinel : int16_t(3277);
+			slot.mv_pixels[i * 2 + 1] = (i == 0) ? 0 : (i == 1) ? spacewarp_mv_zero_avatar_sentinel : int16_t(-1638);
+		}
+		external_depth_receiver::acquired_frame out;
+		assert(rx.try_acquire_frame(now, 1, out) == external_depth_receiver::acquire_status::ok);
+		assert(out.has_residual_mv);
+		assert((out.flags & spacewarp_flag_has_mv) != 0);
+		assert((out.flags & spacewarp_flag_mv_absolute) == 0);
+		assert(out.mv_pixels.size() == 24);
+		assert(out.mv_pixels[0] == 0 and out.mv_pixels[1] == 0);
+		assert(out.mv_pixels[2] == spacewarp_mv_zero_avatar_sentinel and out.mv_pixels[3] == spacewarp_mv_zero_avatar_sentinel);
+		assert(out.mv_pixels[4] == 3277 and out.mv_pixels[5] == -1638);
+	}
+
+	// Same bytes, different motion semantics. Invalid modes must not poison depth.
+	external_depth_receiver::acquired_frame decoded;
+	for (uint32_t seq: {2u, 3u})
+	{
+		write_test_slot(shm, seq, 64, 64, 555, now, 1, slot_flag_valid | slot_flag_has_residual_mv);
+		auto & slot = shm->slots[seq % kNumSlots];
+		slot.hdr.mv_width = slot.hdr.mv_height = 64;
+		slot.hdr.mv_max_abs_ndc = 2.0f;
+		slot.hdr.mv_bbox[0][2] = slot.hdr.mv_bbox[0][3] = 1;
+		slot.hdr.mv_payload_bytes = 4;
+		slot.hdr.mv_flags = seq == 2 ? kMvAbsoluteXY : 0x80000001u;
+		slot.mv_pixels[0] = slot.mv_pixels[1] = spacewarp_mv_zero_avatar_sentinel;
+		assert(rx.try_acquire_frame(now, 1, decoded) == external_depth_receiver::acquire_status::ok);
+		assert(decoded.pixels[0] == 555);
+		assert((decoded.flags & spacewarp_mv_flags) == (seq == 2 ? spacewarp_mv_flags : 0));
+		assert(decoded.has_residual_mv == (seq == 2));
+		assert(decoded.mv_pixels.size() == (seq == 2 ? 2u : 0u));
+	}
+
+	// 2. Malformed bbox (x1 > mv_width) drops MV cleanly without dropping valid depth pixels
+	{
+		write_test_slot(shm, 4, 64, 64, 888, now, 1, slot_flag_valid | slot_flag_has_residual_mv);
+		auto & slot = shm->slots[4 % kNumSlots];
+		slot.hdr.mv_width = 64;
+		slot.hdr.mv_height = 64;
+		slot.hdr.mv_max_abs_ndc = 2.0f;
+		slot.hdr.mv_bbox[0][0] = 10;
+		slot.hdr.mv_bbox[0][1] = 10;
+		slot.hdr.mv_bbox[0][2] = 99; // invalid > 64
+		slot.hdr.mv_bbox[0][3] = 20;
+		slot.hdr.mv_payload_bytes = 89 * 10 * 4;
+		external_depth_receiver::acquired_frame out;
+		assert(rx.try_acquire_frame(now, 1, out) == external_depth_receiver::acquire_status::ok);
+		assert(out.pixels[0] == 888);
+		assert(not out.has_residual_mv);
+		assert((out.flags & spacewarp_flag_has_mv) == 0);
+	}
+
+	munmap(shm, sizeof(external_depth_shm));
+	close(pfd);
+	std::printf("  [PASS] WVD1 v3 residual MV seqlock read, sentinel preservation, and malformed bbox fallback\n");
 }
 
 int main()
@@ -718,6 +832,7 @@ int main()
 	const std::string p5 = base + "_wait_shm.shm";
 	const std::string p6 = base + "_app_pair.shm";
 	const std::string p7 = base + "_v2_pose.shm";
+	const std::string p8 = base + "_v3_mv.shm";
 
 	auto cleanup = [&]() {
 		unlink(p1.c_str());
@@ -727,6 +842,7 @@ int main()
 		unlink(p5.c_str());
 		unlink(p6.c_str());
 		unlink(p7.c_str());
+		unlink(p8.c_str());
 	};
 	cleanup();
 
@@ -737,6 +853,7 @@ int main()
 	test_wait_and_try_acquire(p4, p5);
 	test_app_frame_pairing(p6);
 	test_v2_camera_pose_and_clip_z(p7);
+	test_v3_residual_mv_validation(p8);
 	cleanup();
 
 	std::printf("ALL external_depth IPC unit & integration tests PASSED!\n");

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D source[2];
+layout(binding = 1, std430) writeonly buffer Output { float rgb[]; };
+layout(push_constant) uniform Params { ivec4 rect[2]; } pc;
+
+void main()
+{
+	// Signed extents include the layer Y flip. Average four linear-light
+	// samples, then convert to the sRGB bytes used to train the network.
+	int eye = int(gl_GlobalInvocationID.z);
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec4 r = pc.rect[eye];
+	ivec2 dims = textureSize(source[eye], 0);
+	vec2 lo = vec2(min(r.xy, r.xy + r.zw)) + 0.5;
+	vec2 hi = vec2(max(r.xy, r.xy + r.zw)) - 0.5;
+	int side = int(gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+	vec2 scale = vec2(r.zw) / float(side);
+	vec3 c = vec3(0);
+	for (int i = 0; i < 4; ++i)
+	{
+		vec2 sub = vec2(0.25) + 0.5 * vec2(i & 1, i >> 1);
+		vec2 s = clamp(vec2(r.xy) + (vec2(p) + sub) * scale, lo, hi);
+		c += textureLod(source[eye], s / vec2(dims), 0).rgb;
+	}
+	c = clamp(c * 0.25, 0.0, 1.0);
+	c = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, 12.92 * c, lessThan(c, vec3(0.0031308)));
+	for (int i = 0; i < 3; ++i)
+		rgb[((eye * 3 + i) * side + p.y) * side + p.x] = round(c[i] * 255.0);
+}

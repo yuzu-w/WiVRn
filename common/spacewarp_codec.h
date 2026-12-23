@@ -49,7 +49,10 @@ enum spacewarp_flags : uint8_t
 	spacewarp_flag_has_mv = 1u << 1,
 	spacewarp_flag_external_src = 1u << 2,
 	spacewarp_flag_infinite_far = 1u << 3,
+	spacewarp_flag_mv_absolute = 1u << 4, // replace XY instead of adding to static MV
 };
+
+inline constexpr uint8_t spacewarp_mv_flags = spacewarp_flag_has_mv | spacewarp_flag_mv_absolute;
 
 struct spacewarp_clip_planes
 {
@@ -85,6 +88,20 @@ inline constexpr uint16_t spacewarp_max_depth_dim = 1024;
 inline constexpr uint8_t spacewarp_min_precision_bits = 10;
 inline constexpr uint8_t spacewarp_max_precision_bits = 16;
 inline constexpr uint8_t spacewarp_default_precision_bits = 12;
+
+// Sentinel value in quantized int16_t avatar MV (both modes):
+//   (0, 0)                     -> static / non-avatar pixel (keep static MV + allow hand ellipsoid)
+//   (INT16_MIN, INT16_MIN)     -> valid avatar pixel with zero vector (suppresses hand ellipsoid)
+//   any other (qx, qy)         -> valid avatar pixel, mv_ndc = (qx, qy) * (max_abs_ndc / 32767.0f)
+inline constexpr int16_t spacewarp_mv_zero_avatar_sentinel = -32768;
+
+// Computes the total number of int16_t samples (2 per pixel: dx, dy) covered by per-eye half-open
+// bounding boxes [x0, y0, x1, y1). Returns false if any non-empty bbox exceeds [width, height].
+bool spacewarp_validate_mv_bboxes(
+        const std::array<std::array<uint16_t, 4>, 2> & bbox,
+        uint16_t width,
+        uint16_t height,
+        size_t & out_sample_count) noexcept;
 
 // Returns whether the given compression backend is compiled into this binary.
 bool spacewarp_compression_supported(spacewarp_compression compression) noexcept;
@@ -152,5 +169,22 @@ bool spacewarp_decode_depth(
         spacewarp_compression compression,
         bool expand_to_unorm16,
         std::vector<uint16_t> & out_planar_stereo);
+
+// Encodes packed per-eye-bbox residual NDC motion vectors (interleaved int16_t dx, dy)
+// using lossless 4-byte-plane split + raw deflate/LZ4 (preserves sentinel values bit-exact).
+bool spacewarp_encode_residual_mv(
+        spacewarp_codec_context & ctx,
+        std::span<const int16_t> packed_bbox_mv,
+        spacewarp_compression compression,
+        std::vector<uint8_t> & out_compressed,
+        uint32_t & out_uncompressed_size);
+
+// Decodes packed per-eye-bbox residual NDC motion vectors into out_packed_bbox_mv.
+bool spacewarp_decode_residual_mv(
+        spacewarp_codec_context & ctx,
+        std::span<const uint8_t> compressed,
+        uint32_t expected_uncompressed_size,
+        spacewarp_compression compression,
+        std::vector<int16_t> & out_packed_bbox_mv);
 
 } // namespace wivrn

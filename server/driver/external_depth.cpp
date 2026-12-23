@@ -97,6 +97,7 @@ external_depth_receiver::external_depth_receiver(const config & cfg_) :
 	shm->server.requested_format = static_cast<uint8_t>(cfg.requested_format);
 	shm->server.requested_precision = std::clamp(cfg.requested_precision, spacewarp_min_precision_bits, spacewarp_max_precision_bits);
 	shm->server.active_fps_divider = 1;
+	shm->server.mv_capabilities = ext_depth_ipc::kMvAbsoluteXY;
 	shm->server.server_pid = static_cast<uint32_t>(getpid());
 	__atomic_store_n(&shm->server.server_active, 1u, __ATOMIC_RELEASE);
 
@@ -301,6 +302,8 @@ external_depth_receiver::acquire_status external_depth_receiver::copy_slot(
 	const bool is_discontinuity_only =
 	        (hdr.flags & ext_depth_ipc::slot_flag_discontinuity) != 0 and hdr.payload_bytes == 0;
 
+	bool mv_valid = false;
+	std::array<std::array<uint16_t, 4>, 2> mv_bbox{};
 	if (not is_discontinuity_only)
 	{
 		if ((hdr.flags & ext_depth_ipc::slot_flag_valid) == 0)
@@ -324,18 +327,46 @@ external_depth_receiver::acquire_status external_depth_receiver::copy_slot(
 
 		out.pixels.resize(expected_bytes / sizeof(uint16_t));
 		std::memcpy(out.pixels.data(), shm->slots[s].pixels, expected_bytes);
+
+		out.mv_pixels.clear();
+		if ((hdr.flags & ext_depth_ipc::slot_flag_has_residual_mv) != 0 and
+		    (hdr.mv_flags & ~ext_depth_ipc::kMvAbsoluteXY) == 0 and
+		    hdr.mv_width >= spacewarp_min_depth_dim and hdr.mv_width <= ext_depth_ipc::kMaxDim and
+		    hdr.mv_height >= spacewarp_min_depth_dim and hdr.mv_height <= ext_depth_ipc::kMaxDim and
+		    std::isfinite(hdr.mv_max_abs_ndc) and hdr.mv_max_abs_ndc > 0.0f and hdr.mv_max_abs_ndc <= 16.0f)
+		{
+			for (size_t e = 0; e < 2; ++e)
+			{
+				if (hdr.mv_bbox[e][0] < hdr.mv_bbox[e][2] and hdr.mv_bbox[e][1] < hdr.mv_bbox[e][3])
+					mv_bbox[e] = {hdr.mv_bbox[e][0], hdr.mv_bbox[e][1], hdr.mv_bbox[e][2], hdr.mv_bbox[e][3]};
+				else
+					mv_bbox[e] = {0, 0, 0, 0};
+			}
+			size_t expected_mv_samples = 0;
+			if (spacewarp_validate_mv_bboxes(mv_bbox, hdr.mv_width, hdr.mv_height, expected_mv_samples) and
+			    expected_mv_samples > 0 and
+			    expected_mv_samples <= ext_depth_ipc::kMaxMvSamples * 2u and
+			    hdr.mv_payload_bytes == expected_mv_samples * sizeof(int16_t))
+			{
+				out.mv_pixels.resize(expected_mv_samples);
+				std::memcpy(out.mv_pixels.data(), shm->slots[s].mv_pixels, hdr.mv_payload_bytes);
+				mv_valid = true;
+			}
+		}
 	}
 	else
 	{
 		out.pixels.clear();
+		out.mv_pixels.clear();
 	}
 
-	// CRITICAL seqlock fence: prevent header/pixel loads above from sinking past closing s2 load.
+	// CRITICAL seqlock fence: prevent header/pixel/MV loads above from sinking past closing s2 load.
 	std::atomic_thread_fence(std::memory_order_acquire);
 	const uint32_t s2 = __atomic_load_n(&shm->slots[s].hdr.state_seq, __ATOMIC_RELAXED);
 	if (s1 != s2)
 	{
 		out.pixels.clear();
+		out.mv_pixels.clear();
 		return reject_frame(now_ns);
 	}
 
@@ -404,6 +435,29 @@ external_depth_receiver::acquire_status external_depth_receiver::copy_slot(
 	}
 	if (hdr.flags & ext_depth_ipc::slot_flag_infinite_far)
 		out.flags |= spacewarp_flag_infinite_far;
+
+	out.has_residual_mv = mv_valid;
+	if (mv_valid)
+	{
+		out.mv_width = hdr.mv_width;
+		out.mv_height = hdr.mv_height;
+		out.mv_max_abs_ndc = hdr.mv_max_abs_ndc;
+		out.mv_bbox = mv_bbox;
+		out.flags |= spacewarp_flag_has_mv;
+		if (hdr.mv_flags & ext_depth_ipc::kMvAbsoluteXY)
+			out.flags |= spacewarp_flag_mv_absolute;
+		diag_mv_frames.fetch_add(1, std::memory_order_relaxed);
+		diag_mv_draws.fetch_add(hdr.mv_avatar_draws, std::memory_order_relaxed);
+		diag_mv_skipped.fetch_add(hdr.mv_skipped_draws, std::memory_order_relaxed);
+	}
+	else
+	{
+		out.mv_width = 0;
+		out.mv_height = 0;
+		out.mv_max_abs_ndc = 2.0f;
+		out.mv_bbox = {};
+		out.mv_pixels.clear();
+	}
 
 	if (not producer_active)
 		U_LOG_I("External depth: receiving frames (%ux%u, %u-bit) from producer%s",
@@ -738,6 +792,14 @@ void external_depth_receiver::run_udp(std::stop_token stop)
 					U_LOG_I("External depth pairing: lag(prev_frame-echo) <0:%u 0:%u 1:%u 2:%u 3:%u 4:%u >=5:%u | ready=%u waited=%u (avg %.2f ms) missed=%u",
 					        lag[0], lag[1], lag[2], lag[3], lag[4], lag[5], lag[6],
 					        imm, ok, ok ? ok_us / 1000.0 / ok : 0.0, missed);
+				}
+				const uint32_t mv_f = diag_mv_frames.exchange(0, std::memory_order_relaxed);
+				const uint32_t mv_d = diag_mv_draws.exchange(0, std::memory_order_relaxed);
+				const uint32_t mv_s = diag_mv_skipped.exchange(0, std::memory_order_relaxed);
+				if (mv_f or mv_d or mv_s)
+				{
+					U_LOG_I("External avatar residual MV: frames=%u replayed_draws=%u skipped_draws=%u",
+					        mv_f, mv_d, mv_s);
 				}
 			}
 			packets = rejected = 0;

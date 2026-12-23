@@ -38,13 +38,15 @@ namespace ext_depth_ipc
 {
 
 inline constexpr uint32_t kShmMagic = 0x31445657u; // "WVD1"
-inline constexpr uint32_t kShmVersion = 2u;
+inline constexpr uint32_t kShmVersion = 3u;
 inline constexpr uint32_t kNumSlots = 4u;
 inline constexpr uint32_t kMaxDim = 512u;
-inline constexpr uint32_t kMaxPixels = kMaxDim * kMaxDim * 2u; // 524,288 uint16_t = 1,048,576 B
+inline constexpr uint32_t kMaxPixels = kMaxDim * kMaxDim * 2u;    // 524,288 uint16_t = 1,048,576 B
+inline constexpr uint32_t kMaxMvSamples = kMaxDim * kMaxDim * 2u; // 524,288 pixels * 2 int16_t = 2,097,152 B
 
 inline constexpr uint32_t kUdpMagic = 0x50445657u; // "WVDP"
 inline constexpr uint16_t kUdpVersion = 1u;
+inline constexpr uint32_t kMvAbsoluteXY = 1u << 0; // server capability and per-slot selection
 
 enum slot_flags : uint32_t
 {
@@ -59,6 +61,7 @@ enum slot_flags : uint32_t
 	slot_flag_app_display_time = 1u << 5,
 	slot_flag_camera_pose = 1u << 6,      // view_matrix[0..1] valid
 	slot_flag_detected_clip_z = 1u << 7,  // detected_near_z / detected_far_z valid
+	slot_flag_has_residual_mv = 1u << 8,  // mv_bbox / mv_pixels residual avatar MV valid (WVD1 v3)
 };
 
 enum pose_flags : uint32_t
@@ -89,9 +92,11 @@ struct alignas(64) server_control_t
 	// Predicted display time (CLOCK_MONOTONIC ns) of the application's newest frame, written
 	// when xrWaitFrame returns it. Producers echo it (slot_flag_app_display_time).
 	int64_t app_display_time_ns;
-	uint32_t reserved2[2];
+	uint32_t mv_capabilities; // legacy servers leave this zero
+	uint32_t reserved2;
 };
 static_assert(sizeof(server_control_t) == 64);
+static_assert(offsetof(server_control_t, mv_capabilities) == 56);
 
 // Producer -> Server directory block (64 bytes, written ONLY by producer)
 struct alignas(64) producer_header_t
@@ -106,7 +111,7 @@ struct alignas(64) producer_header_t
 };
 static_assert(sizeof(producer_header_t) == 64);
 
-// Per-slot metadata header (192 bytes, v2)
+// Per-slot metadata header (256 bytes, v3; offsets 0..183 are byte-identical to v2)
 struct alignas(64) depth_slot_header_t
 {
 	uint32_t state_seq; // seqlock: ODD = writer busy, EVEN (>0) = stable snapshot
@@ -131,23 +136,46 @@ struct alignas(64) depth_slot_header_t
 	float ipd_world;          // 164..167 (4 B) |p_R - p_L| in world units
 	float detected_near_z[2]; // 168..175 (8 B)
 	float detected_far_z[2];  // 176..183 (8 B); 0 when slot_flag_infinite_far is set
-	uint32_t reserved2[2];    // 184..191 (8 B)
+
+	// WVD1 v3: sparse per-eye dynamic avatar residual motion vectors (offsets 184..255)
+	uint32_t mv_flags;         // 184..187 (4 B): kMvAbsoluteXY or 0 for residual
+	uint32_t mv_payload_bytes; // 188..191 (4 B): valid bytes written in mv_pixels
+	uint16_t mv_bbox[2][4];    // 192..207 (16 B): per-eye half-open [x0, y0, x1, y1], empty = {0,0,0,0}
+	uint16_t mv_width;         // 208..209 (2 B): MV grid width per eye (<= kMaxDim)
+	uint16_t mv_height;        // 210..211 (2 B): MV grid height per eye (<= kMaxDim)
+	float mv_max_abs_ndc;      // 212..215 (4 B): quantization full scale (e.g. 2.0f)
+	uint32_t mv_avatar_draws;  // 216..219 (4 B): diagnostic replayed avatar draws
+	uint32_t mv_skipped_draws; // 220..223 (4 B): diagnostic skipped avatar draws
+	uint32_t reserved3[8];     // 224..255 (32 B): zero-padded to 256 bytes
 };
-static_assert(sizeof(depth_slot_header_t) == 192);
+static_assert(sizeof(depth_slot_header_t) == 256);
 static_assert(offsetof(depth_slot_header_t, view_matrix) == 64);
 static_assert(offsetof(depth_slot_header_t, pose_flags) == 160);
 static_assert(offsetof(depth_slot_header_t, ipd_world) == 164);
 static_assert(offsetof(depth_slot_header_t, detected_near_z) == 168);
 static_assert(offsetof(depth_slot_header_t, detected_far_z) == 176);
+static_assert(offsetof(depth_slot_header_t, mv_flags) == 184);
+static_assert(offsetof(depth_slot_header_t, mv_payload_bytes) == 188);
+static_assert(offsetof(depth_slot_header_t, mv_bbox) == 192);
+static_assert(offsetof(depth_slot_header_t, mv_width) == 208);
+static_assert(offsetof(depth_slot_header_t, mv_height) == 210);
+static_assert(offsetof(depth_slot_header_t, mv_max_abs_ndc) == 212);
+static_assert(offsetof(depth_slot_header_t, mv_avatar_draws) == 216);
+static_assert(offsetof(depth_slot_header_t, mv_skipped_draws) == 220);
 
 struct alignas(64) depth_slot_t
 {
 	depth_slot_header_t hdr;
 	// Planar stereo quantized depth: Eye 0 [0..W*H), Eye 1 [W*H..2*W*H)
 	uint16_t pixels[kMaxPixels];
+	// Tightly packed per-eye-bbox residual NDC motion vectors (interleaved int16_t dx, dy):
+	// Eye 0 occupies [0 .. bw0*bh0*2), Eye 1 immediately follows at [bw0*bh0*2 .. (bw0*bh0+bw1*bh1)*2).
+	// Sentinel: (0,0) = static/non-avatar, (-32768,-32768) = zero-residual avatar pixel.
+	int16_t mv_pixels[kMaxMvSamples * 2u];
 };
-static_assert(offsetof(depth_slot_t, pixels) == 192);
-static_assert(sizeof(depth_slot_t) == 192 + kMaxPixels * sizeof(uint16_t));
+static_assert(offsetof(depth_slot_t, pixels) == 256);
+static_assert(offsetof(depth_slot_t, mv_pixels) == 256 + kMaxPixels * sizeof(uint16_t));
+static_assert(sizeof(depth_slot_t) == 3145984);
 
 struct external_depth_shm
 {
@@ -155,6 +183,7 @@ struct external_depth_shm
 	producer_header_t producer;
 	depth_slot_t slots[kNumSlots];
 };
+static_assert(sizeof(external_depth_shm) == 12584064);
 
 struct udp_notify_packet
 {
@@ -204,6 +233,13 @@ public:
 		std::array<float, 2> detected_near_z{};
 		std::array<float, 2> detected_far_z{};
 		std::vector<uint16_t> pixels;
+		// WVD1 v3 sparse dynamic avatar residual motion vectors
+		bool has_residual_mv = false;
+		uint16_t mv_width = 0;
+		uint16_t mv_height = 0;
+		float mv_max_abs_ndc = 2.0f;
+		std::array<std::array<uint16_t, 4>, 2> mv_bbox{};
+		std::vector<int16_t> mv_pixels;
 	};
 
 	enum class acquire_status : uint8_t
@@ -337,6 +373,9 @@ private:
 	std::atomic<uint32_t> diag_wait_ok{0};
 	std::atomic<uint32_t> diag_wait_missed{0};
 	std::atomic<uint64_t> diag_wait_ok_us{0};
+	std::atomic<uint32_t> diag_mv_frames{0};
+	std::atomic<uint32_t> diag_mv_draws{0};
+	std::atomic<uint32_t> diag_mv_skipped{0};
 	uint64_t rejected_count = 0;
 
 	void run_udp(std::stop_token stop);

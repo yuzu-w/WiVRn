@@ -1,0 +1,24 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.wivrn.swprobe" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
+    <uses-feature android:name="android.hardware.vr.headtracking" android:version="1" android:required="true"/>
+    <uses-permission android:name="org.khronos.openxr.permission.OPENXR"/>
+    <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM"/>
+    <queries>
+        <intent><action android:name="org.khronos.openxr.OpenXRRuntimeService"/></intent>
+        <provider android:name="org.khronos.openxr.OpenXRRuntimeProvider" android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker"/>
+    </queries>
+    <application android:label="WiVRn SpaceWarp Probe" android:hasCode="false" android:allowBackup="false">
+        <meta-data android:name="com.oculus.supportedDevices" android:value="quest3|quest3s"/>
+        <meta-data android:name="com.oculus.vr.focusaware" android:value="true"/>
+        <activity android:name="android.app.NativeActivity" android:screenOrientation="landscape" android:exported="true"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout" android:launchMode="singleTask"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            <meta-data android:name="android.app.lib_name" android:value="probe"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="com.oculus.intent.category.VR"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

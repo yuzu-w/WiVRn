@@ -521,6 +521,8 @@ std::optional<uint64_t> depth_capture::submit_native_depth(const native_depth_in
 		slot.app_delta.reset();
 		slot.hands = input.hands;
 		slot.overlays = input.overlays;
+		slot.has_residual_mv = false;
+		slot.mv_pixels.clear();
 		slot.mode = slot_mode::gpu_readback;
 
 		vk::CommandBufferSubmitInfo cmd_info{.commandBuffer = *slot.cmd};
@@ -570,7 +572,8 @@ bool depth_capture::submit_cpu_depth(
         std::span<const uint16_t> planar_stereo,
         std::optional<to_headset::spacewarp_data_shard::app_delta_t> app_delta,
         const std::array<std::optional<XrPosef>, 2> & hands,
-        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays)
+        std::span<const to_headset::spacewarp_data_shard::overlay_t> overlays,
+        const residual_mv_cpu_input * residual_mv)
 {
 	if (width < spacewarp_min_depth_dim or width > spacewarp_max_depth_dim or
 	    height < spacewarp_min_depth_dim or height > spacewarp_max_depth_dim or
@@ -601,12 +604,30 @@ bool depth_capture::submit_cpu_depth(
 	slot.far_z = far_z;
 	slot.format = format;
 	slot.precision_bits = precision_bits;
-	slot.flags = flags;
+	slot.flags = static_cast<uint8_t>(flags & ~spacewarp_flag_has_mv);
 	slot.app_delta = app_delta;
 	slot.hands = hands;
 	slot.overlays.assign(overlays.begin(), overlays.end());
 	slot.mode = slot_mode::cpu_pixels;
 	slot.cpu_pixels.assign(planar_stereo.begin(), planar_stereo.end());
+
+	slot.has_residual_mv = false;
+	slot.mv_pixels.clear();
+	if (residual_mv and not residual_mv->pixels.empty() and
+	    std::isfinite(residual_mv->max_abs_ndc) and residual_mv->max_abs_ndc > 0.0f)
+	{
+		size_t expected_mv_samples = 0;
+		if (spacewarp_validate_mv_bboxes(residual_mv->bbox, residual_mv->width, residual_mv->height, expected_mv_samples) and
+		    expected_mv_samples == residual_mv->pixels.size())
+		{
+			slot.has_residual_mv = true;
+			slot.mv_width = residual_mv->width;
+			slot.mv_height = residual_mv->height;
+			slot.mv_bbox = residual_mv->bbox;
+			slot.mv_max_abs_ndc = residual_mv->max_abs_ndc;
+			slot.mv_pixels.assign(residual_mv->pixels.begin(), residual_mv->pixels.end());
+		}
+	}
 
 	enqueue_slot(idx);
 	return true;
@@ -627,10 +648,12 @@ void depth_capture::submit_discontinuity(uint64_t frame_idx, uint8_t extra_flags
 	slot.far_z = {1000.0f, 1000.0f};
 	slot.format = depth_format_;
 	slot.precision_bits = precision_bits_;
-	slot.flags = static_cast<uint8_t>(spacewarp_flag_discontinuity | extra_flags);
+	slot.flags = static_cast<uint8_t>(spacewarp_flag_discontinuity | (extra_flags & ~spacewarp_mv_flags));
 	slot.app_delta.reset();
 	slot.hands = {};
 	slot.overlays.clear();
+	slot.has_residual_mv = false;
+	slot.mv_pixels.clear();
 	slot.mode = slot_mode::discontinuity_only;
 
 	enqueue_slot(idx);
@@ -642,6 +665,7 @@ void depth_capture::sender_loop(std::stop_token stop)
 
 	spacewarp_codec_context codec_ctx;
 	std::vector<uint8_t> compressed;
+	std::vector<uint8_t> mv_compressed;
 
 	while (not stop.stop_requested())
 	{
@@ -746,6 +770,40 @@ void depth_capture::sender_loop(std::stop_token stop)
 			continue;
 		}
 
+		// Keep mode and presence together, including when compression or the byte budget drops MV.
+		uint8_t out_flags = static_cast<uint8_t>(slot.flags & ~spacewarp_mv_flags);
+		std::optional<to_headset::spacewarp_data_shard::residual_mv_t> out_mv;
+		if (slot.has_residual_mv and not slot.mv_pixels.empty())
+		{
+			uint32_t mv_uncompressed_size = 0;
+			if (spacewarp_encode_residual_mv(
+			            codec_ctx,
+			            slot.mv_pixels,
+			            compression_,
+			            mv_compressed,
+			            mv_uncompressed_size) and
+			    not mv_compressed.empty())
+			{
+				// Safety budget: only attach MV if total compressed payload still fits inside max_shards UDP budget
+				constexpr size_t max_total_bytes =
+				        static_cast<size_t>(to_headset::spacewarp_data_shard::max_shards) *
+				        to_headset::spacewarp_data_shard::max_payload_size;
+				if (compressed.size() + mv_compressed.size() <= max_total_bytes - 1024u)
+				{
+					compressed.insert(compressed.end(), mv_compressed.begin(), mv_compressed.end());
+					out_mv = to_headset::spacewarp_data_shard::residual_mv_t{
+					        .width = slot.mv_width,
+					        .height = slot.mv_height,
+					        .bbox = slot.mv_bbox,
+					        .max_abs_ndc = slot.mv_max_abs_ndc,
+					        .compressed_size = static_cast<uint32_t>(mv_compressed.size()),
+					        .uncompressed_size = mv_uncompressed_size,
+					};
+					out_flags |= spacewarp_flag_has_mv | (slot.flags & spacewarp_flag_mv_absolute);
+				}
+			}
+		}
+
 		encoded_depth_frame out{
 		        .frame_idx = slot.frame_idx,
 		        .width = slot.width,
@@ -756,10 +814,11 @@ void depth_capture::sender_loop(std::stop_token stop)
 		        .depth_format = slot.format,
 		        .compression = compression_,
 		        .precision_bits = slot.precision_bits,
-		        .flags = slot.flags,
+		        .flags = out_flags,
 		        .app_delta = slot.app_delta,
 		        .hands = slot.hands,
 		        .overlays = slot.overlays,
+		        .residual_mv = out_mv,
 		        .compressed_payload = compressed,
 		        .codes = pixels,
 		};

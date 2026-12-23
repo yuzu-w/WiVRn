@@ -63,6 +63,7 @@ struct fake_encoded_depth_frame
 	uint8_t precision_bits = spacewarp_default_precision_bits;
 	uint8_t flags = 0;
 	std::optional<shard_t::app_delta_t> app_delta;
+	std::optional<shard_t::residual_mv_t> residual_mv;
 	std::span<const uint8_t> compressed_payload;
 };
 
@@ -708,6 +709,114 @@ void test_hands_and_overlays_roundtrip_and_validation()
 	}
 	std::printf("[PASS] hands & overlays round-trip and malformed metadata rejection\n");
 }
+
+void test_residual_mv_roundtrip_and_validation()
+{
+	spacewarp_codec_context codec;
+	const uint16_t w = 64, h = 64;
+	std::vector<uint16_t> depth(w * h * 2u, 1024);
+	std::vector<uint8_t> combined;
+	uint32_t depth_raw = 0;
+	CHECK(spacewarp_encode_depth(codec, depth, w, h, 12, spacewarp_compression::zlib_med_bs, combined, depth_raw));
+
+	const std::array<std::array<uint16_t, 4>, 2> bbox = {{{8, 12, 24, 28}, {10, 12, 26, 28}}};
+	size_t mv_samples = 0;
+	CHECK(spacewarp_validate_mv_bboxes(bbox, w, h, mv_samples));
+	std::vector<int16_t> mv(mv_samples);
+	for (size_t p = 0; p < mv_samples / 2u; ++p)
+	{
+		if (p == 0)
+		{
+			mv[p * 2] = 0;
+			mv[p * 2 + 1] = 0;
+		}
+		else if (p == 1)
+		{
+			mv[p * 2] = spacewarp_mv_zero_avatar_sentinel;
+			mv[p * 2 + 1] = spacewarp_mv_zero_avatar_sentinel;
+		}
+		else
+		{
+			mv[p * 2] = 3277;
+			mv[p * 2 + 1] = -3277;
+		}
+	}
+	std::vector<uint8_t> mv_comp;
+	uint32_t mv_raw = 0;
+	CHECK(spacewarp_encode_residual_mv(codec, mv, spacewarp_compression::zlib_med_bs, mv_comp, mv_raw));
+	combined.insert(combined.end(), mv_comp.begin(), mv_comp.end());
+
+	fake_encoded_depth_frame fake{
+	        .frame_idx = 200,
+	        .width = w,
+	        .height = h,
+	        .uncompressed_size = depth_raw,
+	        .depth_format = spacewarp_depth_format::d16_log_depth,
+	        .compression = spacewarp_compression::zlib_med_bs,
+	        .precision_bits = 12,
+	        .flags = spacewarp_flag_external_src | spacewarp_flag_has_mv,
+	        .residual_mv = shard_t::residual_mv_t{
+	                .width = w,
+	                .height = h,
+	                .bbox = bbox,
+	                .max_abs_ndc = 2.0f,
+	                .compressed_size = static_cast<uint32_t>(mv_comp.size()),
+	                .uncompressed_size = mv_raw,
+	        },
+	        .compressed_payload = combined,
+	};
+
+	std::vector<shard_t> shards;
+	CHECK(spacewarp_emit_shards(fake, shard_t::max_payload_size, [&](shard_t && s) {
+		shards.push_back(wire(s));
+	}) >= 1);
+
+	{
+		receiver r(receiver::threading::inline_decode);
+		for (auto & s: shards)
+			r.push_shard(copy(s));
+		auto out = r.lookup(200);
+		CHECK(out != nullptr and out->valid);
+		CHECK(out->has_residual_mv);
+		CHECK(out->ready_at.time_since_epoch().count() > 0);
+		CHECK((out->flags & spacewarp_flag_mv_absolute) == 0);
+		CHECK(out->mv_width == w and out->mv_height == h);
+		CHECK(out->mv_bbox == bbox);
+		CHECK(out->mv_pixels == mv);
+		CHECK(out->mv_pixels[0] == 0 and out->mv_pixels[1] == 0);
+		CHECK(out->mv_pixels[2] == spacewarp_mv_zero_avatar_sentinel and out->mv_pixels[3] == spacewarp_mv_zero_avatar_sentinel);
+	}
+
+	// Carry absolute mode through actual sharding, serialization and decompression.
+	fake.flags |= spacewarp_flag_mv_absolute;
+	for (bool corrupt: {false, true})
+	{
+		receiver r(receiver::threading::inline_decode);
+		if (corrupt)
+			std::fill(combined.end() - mv_comp.size(), combined.end(), 0xff);
+		CHECK(spacewarp_emit_shards(fake, shard_t::max_payload_size, [&](shard_t && s) {
+			r.push_shard(wire(s));
+		}) >= 1);
+		auto out = r.lookup(200);
+		CHECK(out and out->valid);
+		CHECK(out->has_residual_mv == !corrupt);
+		CHECK((out->flags & spacewarp_mv_flags) == (corrupt ? 0 : spacewarp_mv_flags));
+		if (not corrupt)
+			CHECK(out->mv_pixels == mv);
+	}
+
+	// Malformed residual_mv bbox must be rejected at shard 0 validation
+	{
+		receiver r(receiver::threading::inline_decode);
+		auto bad_shards = shards;
+		bad_shards[0].header->residual_mv->bbox[0][2] = 999;
+		for (auto & s: bad_shards)
+			r.push_shard(copy(s));
+		CHECK(r.lookup(200) == nullptr);
+		CHECK(r.get_stats().frames_rejected == 1);
+	}
+	std::printf("[PASS] residual_mv reassembly, decode, sentinel preservation, and malformed metadata rejection\n");
+}
 } // namespace
 
 int main()
@@ -723,6 +832,7 @@ int main()
 	test_worker_thread();
 	test_app_delta_roundtrip_and_validation();
 	test_hands_and_overlays_roundtrip_and_validation();
+	test_residual_mv_roundtrip_and_validation();
 	std::printf("ALL spacewarp_depth_receiver tests PASSED\n");
 	return 0;
 }

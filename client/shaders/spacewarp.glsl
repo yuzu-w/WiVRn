@@ -30,6 +30,8 @@ struct eye_params_t
 	vec4 hand_uv_aabb[2];
 	mat4 cur_hand_from_cur_view[2];
 	mat4 prev_clip_from_cur_view_hand[2];
+	// Per-eye residual MV half-open texel bbox [x0, y0, x1, y1] (empty = 0,0,0,0)
+	ivec4 mv_bbox;
 };
 
 layout(std140, set = 0, binding = 0) uniform frame_ubo_t
@@ -38,7 +40,10 @@ layout(std140, set = 0, binding = 0) uniform frame_ubo_t
 	vec4 mv_scale;           // (scale_x, scale_y, scale_z, 0.0)
 	vec4 tex_and_hand_xy;    // (depth_w, depth_h, hand_center_x, hand_center_y)
 	vec4 hand_inv_r2_and_cz; // (inv_rx2, inv_ry2, inv_rz2, hand_center_z)
-	uvec4 control;           // (depth_mode, flags, hand_mask, reserved)
+	vec4 mv_residual_params; // (mv_w, mv_h, mv_max_abs_ndc / 32767.0, 0.0)
+	uvec4 control;           // (depth_mode, flags, hand_mask, has_residual_mv)
+	vec4 flow_size_and_step; // (flow_w, flow_h, ndc_step_x * scale, ndc_step_y * scale); flow_w <= 0 => off
+	vec4 flow_filter_params; // (depth_rel_thresh, max_ndc, 0.0, 0.0)
 } ubo;
 
 #ifdef VERT_SHADER

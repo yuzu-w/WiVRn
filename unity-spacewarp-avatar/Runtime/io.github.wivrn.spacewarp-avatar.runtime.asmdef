@@ -1,0 +1,25 @@
+{
+  "name": "io.github.wivrn.spacewarp-avatar.runtime",
+  "rootNamespace": "WiVRn.SpaceWarp.Avatar",
+  "references": [],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [
+    {
+      "name": "com.vrchat.base",
+      "expression": "",
+      "define": "WIVRN_HAS_VRC_SDKBASE"
+    },
+    {
+      "name": "com.vrchat.avatars",
+      "expression": "",
+      "define": "WIVRN_HAS_VRCSDK_AVATARS"
+    }
+  ],
+  "noEngineReferences": false
+}

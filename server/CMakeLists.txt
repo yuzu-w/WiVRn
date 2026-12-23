@@ -275,14 +275,56 @@ if (WIVRN_BUILD_SERVER)
 
 	include(CompileGLSL)
 	FetchContent_GetProperties(monado SOURCE_DIR _monado_src)
+	option(WIVRN_USE_NCNN_FLOW "Build the experimental SpaceWarp SEA-RAFT diagnostics" OFF)
+	if(WIVRN_USE_NCNN_FLOW)
+		find_package(ncnn CONFIG REQUIRED)
+		if(NOT NCNN_VULKAN)
+			message(FATAL_ERROR "SpaceWarp flow requires ncnn with Vulkan support")
+		endif()
+		add_library(wivrn-flow-ncnn STATIC compositor/flow_ncnn.cpp)
+		target_link_libraries(wivrn-flow-ncnn PRIVATE ncnn Vulkan::Vulkan)
+		wivrn_compile_glsl(wivrn-flow-ncnn
+			TARGET_ENV vulkan1.1
+			NAMESPACE wivrn::flow
+			SHADERS
+				"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/searaft_corr_fp16.comp"
+				"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/searaft_corr_fp32.comp"
+		)
+		target_sources(wivrn-server PRIVATE compositor/flow_capture.cpp compositor/flow_residual.cpp compositor/flow_sender.cpp)
+		target_link_libraries(wivrn-server PRIVATE wivrn-flow-ncnn)
+		target_compile_definitions(wivrn-server PRIVATE WIVRN_USE_NCNN_FLOW)
+		set(_flow_shader "${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/flow_rgb.comp")
+	endif()
 	wivrn_compile_glsl(wivrn-server
 		TARGET_ENV vulkan1.3
 		SHADERS
 			"${_monado_src}/src/xrt/auxiliary/render/shaders/layer.comp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/foveation.comp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/compositor/shaders/depth_downsample.comp"
+			${_flow_shader}
 		)
 
+	if(WIVRN_BUILD_TEST)
+		add_executable(test-flow-residual ../tests/test_flow_residual.cpp compositor/flow_residual.cpp)
+		target_link_libraries(test-flow-residual PRIVATE Eigen3::Eigen wivrn-common xrt-external-openxr)
+	endif()
+	if(WIVRN_USE_NCNN_FLOW AND WIVRN_BUILD_TEST)
+		add_executable(test-flow-ncnn ../tests/test_flow_ncnn.cpp)
+		target_link_libraries(test-flow-ncnn PRIVATE wivrn-flow-ncnn Vulkan::Vulkan)
+		add_executable(test-flow-capture
+			../tests/test_flow_capture.cpp
+			compositor/flow_capture.cpp
+			compositor/flow_residual.cpp
+			compositor/flow_sender.cpp
+			../client/scenes/spacewarp_flow_receiver.cpp
+			utils/wivrn_vk_bundle.cpp
+			${CMAKE_CURRENT_BINARY_DIR}/wivrn-server_shaders.cpp
+		)
+		target_include_directories(test-flow-capture PRIVATE . ../client/scenes ${CMAKE_CURRENT_BINARY_DIR})
+		target_compile_definitions(test-flow-capture PRIVATE VULKAN_HPP_NO_CONSTRUCTORS)
+		target_link_libraries(test-flow-capture PRIVATE aux_util aux_vk xrt-interfaces xrt-external-openxr
+			Eigen3::Eigen wivrn-common wivrn-common-server wivrn-flow-ncnn)
+	endif()
 	target_compile_definitions(wivrn-server PRIVATE JSON_DIAGNOSTICS=1)
 
 	configure_file(dist/wivrn.service.in wivrn.service)
